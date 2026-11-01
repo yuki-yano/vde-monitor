@@ -162,6 +162,29 @@ describe("createUsageDashboardService", () => {
     expect(provider.capabilities.modelWindows).toBe(true);
   });
 
+  it("omits the Claude session window when the plan has no 5-hour limit", async () => {
+    mocks.fetchClaudeOauthUsageWithFallback.mockResolvedValue({
+      fiveHour: null,
+      sevenDay: {
+        utilizationPercent: 30,
+        resetsAt: "2026-02-28T12:00:00.000Z",
+        windowDurationMins: 10_080,
+      },
+      modelWindows: [],
+    });
+    const service = createUsageDashboardService({
+      usageConfig: configDefaults.usage,
+    });
+
+    const provider = await service.getProviderSnapshot("claude");
+
+    expect(provider.status).toBe("ok");
+    expect(provider.windows).toEqual([
+      expect.objectContaining({ id: "weekly", utilizationPercent: 30 }),
+    ]);
+    expect(provider.capabilities.session).toBe(false);
+  });
+
   it("refreshes weekly usage when the Codex session limit disappears", async () => {
     vi.useFakeTimers();
     try {

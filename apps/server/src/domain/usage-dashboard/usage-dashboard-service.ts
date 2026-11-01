@@ -171,16 +171,21 @@ const buildClaudeSnapshot = async ({
 }): Promise<UsageSnapshotCore> => {
   const response = await fetchClaudeOauthUsageWithFallback({ timeoutMs });
 
-  const windows: UsageMetricWindow[] = [
-    createUsageMetricWindow({
-      id: "session",
-      title: "Session",
-      utilizationPercent: response.fiveHour.utilizationPercent,
-      windowDurationMs: response.fiveHour.windowDurationMins * 60 * 1000,
-      resetsAt: response.fiveHour.resetsAt,
-      nowMs,
-      balancedThresholdPercent,
-    }),
+  const windows: UsageMetricWindow[] = [];
+  if (response.fiveHour) {
+    windows.push(
+      createUsageMetricWindow({
+        id: "session",
+        title: "Session",
+        utilizationPercent: response.fiveHour.utilizationPercent,
+        windowDurationMs: response.fiveHour.windowDurationMins * 60 * 1000,
+        resetsAt: response.fiveHour.resetsAt,
+        nowMs,
+        balancedThresholdPercent,
+      }),
+    );
+  }
+  windows.push(
     createUsageMetricWindow({
       id: "weekly",
       title: "Weekly",
@@ -190,7 +195,7 @@ const buildClaudeSnapshot = async ({
       nowMs,
       balancedThresholdPercent,
     }),
-  ];
+  );
 
   for (const modelWindow of response.modelWindows) {
     windows.push(
@@ -207,6 +212,7 @@ const buildClaudeSnapshot = async ({
   }
 
   const capabilities = baseCapabilities("claude");
+  capabilities.session = response.fiveHour != null;
   capabilities.modelWindows = response.modelWindows.length > 0;
 
   return {

@@ -20,7 +20,8 @@ type ClaudeModelUsageWindow = ClaudeUsageWindow & {
 };
 
 export type ClaudeOauthUsageResponse = {
-  fiveHour: ClaudeUsageWindow;
+  // null for plans without a 5-hour limit
+  fiveHour: ClaudeUsageWindow | null;
   sevenDay: ClaudeUsageWindow;
   modelWindows: ClaudeModelUsageWindow[];
 };
@@ -105,7 +106,7 @@ const parseClaudeOauthUsage = (value: unknown): ClaudeOauthUsageResponse | null 
 
   const fiveHour = parseWindow(value.five_hour ?? value.fiveHour, CLAUDE_FIVE_HOUR_MINS);
   const sevenDay = parseWindow(value.seven_day ?? value.sevenDay, CLAUDE_SEVEN_DAY_MINS);
-  if (!fiveHour || !sevenDay) {
+  if (!sevenDay) {
     return null;
   }
   return {

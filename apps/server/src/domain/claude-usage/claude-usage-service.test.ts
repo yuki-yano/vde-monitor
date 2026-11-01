@@ -130,13 +130,48 @@ describe("fetchClaudeOauthUsageWithFallback", () => {
 
     const usage = await fetchClaudeOauthUsageWithFallback({ timeoutMs: 1_000 });
 
-    expect(usage.fiveHour.utilizationPercent).toBe(10);
+    expect(usage.fiveHour?.utilizationPercent).toBe(10);
     expect(usage.sevenDay.utilizationPercent).toBe(20);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const headers = fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string> | undefined;
     expect(headers?.Authorization).toBe("Bearer file-token");
     expect(mocks.execa).not.toHaveBeenCalled();
     expect(mocks.writeFile).not.toHaveBeenCalled();
+  });
+
+  it("accepts a usage response without a 5-hour limit", async () => {
+    mocks.readFile.mockResolvedValue(
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: "file-token",
+        },
+      }),
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            five_hour: null,
+            seven_day: {
+              utilization: 20,
+              resets_at: "2026-03-01T10:00:00.000Z",
+            },
+          }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+            },
+          },
+        ),
+      ),
+    );
+
+    const usage = await fetchClaudeOauthUsageWithFallback({ timeoutMs: 1_000 });
+
+    expect(usage.fiveHour).toBeNull();
+    expect(usage.sevenDay.utilizationPercent).toBe(20);
   });
 
   it("parses weekly scoped model limits from the usage response", async () => {
@@ -220,7 +255,7 @@ describe("fetchClaudeOauthUsageWithFallback", () => {
 
     const usage = await fetchClaudeOauthUsageWithFallback({ timeoutMs: 1_000 });
 
-    expect(usage.fiveHour.utilizationPercent).toBe(30);
+    expect(usage.fiveHour?.utilizationPercent).toBe(30);
     expect(usage.sevenDay.utilizationPercent).toBe(40);
     expect(fetchMock).toHaveBeenCalledTimes(2);
     const firstHeaders = fetchMock.mock.calls[0]?.[1]?.headers as
@@ -259,7 +294,7 @@ describe("fetchClaudeOauthUsageWithFallback", () => {
 
     const usage = await fetchClaudeOauthUsageWithFallback({ timeoutMs: 1_000 });
 
-    expect(usage.fiveHour.utilizationPercent).toBe(31);
+    expect(usage.fiveHour?.utilizationPercent).toBe(31);
     expect(usage.sevenDay.utilizationPercent).toBe(41);
     expect(fetchMock).toHaveBeenCalledTimes(2);
     const secondHeaders = fetchMock.mock.calls[1]?.[1]?.headers as
@@ -290,7 +325,7 @@ describe("fetchClaudeOauthUsageWithFallback", () => {
 
     const usage = await fetchClaudeOauthUsageWithFallback({ timeoutMs: 1_000 });
 
-    expect(usage.fiveHour.utilizationPercent).toBe(32);
+    expect(usage.fiveHour?.utilizationPercent).toBe(32);
     const secondHeaders = fetchMock.mock.calls[1]?.[1]?.headers as
       | Record<string, string>
       | undefined;
@@ -347,7 +382,7 @@ attributes:
 
     const usage = await fetchClaudeOauthUsageWithFallback({ timeoutMs: 1_000 });
 
-    expect(usage.fiveHour.utilizationPercent).toBe(12);
+    expect(usage.fiveHour?.utilizationPercent).toBe(12);
     expect(usage.sevenDay.utilizationPercent).toBe(34);
     expect(fetchMock).toHaveBeenCalledTimes(2);
     const firstHeaders = fetchMock.mock.calls[0]?.[1]?.headers as
@@ -457,7 +492,7 @@ attributes:
 
     const usage = await fetchClaudeOauthUsageWithFallback({ timeoutMs: 1_000 });
 
-    expect(usage.fiveHour.utilizationPercent).toBe(55);
+    expect(usage.fiveHour?.utilizationPercent).toBe(55);
     expect(usage.sevenDay.utilizationPercent).toBe(65);
     expect(fetchMock).toHaveBeenCalledTimes(4);
     const refreshBody = fetchMock.mock.calls[2]?.[1]?.body;
