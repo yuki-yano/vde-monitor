@@ -1,4 +1,4 @@
-import type { HookStateSignal } from "@vde-monitor/multiplexer";
+import type { HookStateSignal, MultiplexerBackend } from "@vde-monitor/multiplexer";
 import { claudeHookEventSchema, codexHookEventSchema } from "@vde-monitor/shared";
 
 import { deriveCodexHookState, deriveHookState, mapHookToPane } from "./monitor-utils";
@@ -37,6 +37,7 @@ const dispatchHookEvent = (
   event: ParsedHookEvent,
   hookState: { state: HookStateSignal["state"]; reason: string } | null,
   panes: HookPaneSnapshot[],
+  backend: MultiplexerBackend,
   agent: HookEventContext["agent"],
   eventName: HookEventContext["eventName"],
   onHook: (context: HookEventContext) => void,
@@ -44,13 +45,17 @@ const dispatchHookEvent = (
   if (!hookState) {
     return false;
   }
-  const paneId = mapHookToPane(panes, {
-    cmux_surface: event.cmux_surface ?? null,
-    tmux_pane: event.tmux_pane ?? null,
-    herdr_pane: event.herdr_pane ?? null,
-    tty: event.tty,
-    cwd: event.cwd,
-  });
+  const paneId = mapHookToPane(
+    panes,
+    {
+      cmux_surface: event.cmux_surface ?? null,
+      tmux_pane: event.tmux_pane ?? null,
+      herdr_pane: event.herdr_pane ?? null,
+      tty: event.tty,
+      cwd: event.cwd,
+    },
+    backend,
+  );
   if (!paneId) {
     return false;
   }
@@ -75,6 +80,7 @@ const parseLine = (line: string): unknown => {
 export const handleHookLine = (
   line: string,
   panes: HookPaneSnapshot[],
+  backend: MultiplexerBackend,
   onHook: (context: HookEventContext) => void,
 ) => {
   const parsed = parseLine(line);
@@ -87,12 +93,21 @@ export const handleHookLine = (
   }
   const event = result.data;
   const hookState = deriveHookState(event.hook_event_name, event.notification_type);
-  return dispatchHookEvent(event, hookState, panes, "claude", event.hook_event_name, onHook);
+  return dispatchHookEvent(
+    event,
+    hookState,
+    panes,
+    backend,
+    "claude",
+    event.hook_event_name,
+    onHook,
+  );
 };
 
 export const handleCodexHookLine = (
   line: string,
   panes: HookPaneSnapshot[],
+  backend: MultiplexerBackend,
   onHook: (context: HookEventContext) => void,
 ) => {
   const parsed = parseLine(line);
@@ -105,5 +120,13 @@ export const handleCodexHookLine = (
   }
   const event = result.data;
   const hookState = deriveCodexHookState(event.hook_event_name);
-  return dispatchHookEvent(event, hookState, panes, "codex", event.hook_event_name, onHook);
+  return dispatchHookEvent(
+    event,
+    hookState,
+    panes,
+    backend,
+    "codex",
+    event.hook_event_name,
+    onHook,
+  );
 };

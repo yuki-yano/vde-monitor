@@ -1,6 +1,6 @@
 import os from "node:os";
 
-import type { AgentLifecycle } from "@vde-monitor/multiplexer";
+import type { AgentLifecycle, MultiplexerBackend } from "@vde-monitor/multiplexer";
 
 import type { PaneRuntimeState } from "./pane-state";
 
@@ -152,6 +152,7 @@ export const mapHookToPane = (
     tty?: string;
     cwd?: string;
   },
+  backend: MultiplexerBackend,
 ) => {
   if (hook.tmux_pane) {
     return hook.tmux_pane;
@@ -174,7 +175,9 @@ export const mapHookToPane = (
     // accepted only when its controlling TTY uniquely resolves to a monitored surface.
     return null;
   }
-  if (hook.cwd) {
+  // tmux agents always report TMUX_PANE, so a tmux hook without it comes from an
+  // agent running outside tmux and must not be attributed to a pane by cwd.
+  if (hook.cwd && backend !== "tmux") {
     return findSinglePaneId(panes, (pane) => pane.currentPath === hook.cwd);
   }
   return null;

@@ -432,10 +432,10 @@ export const createSessionMonitor = (
     line: string;
   }>(({ agent, line }) => {
     if (agent === "claude") {
-      handleHookLine(line, registry.values(), handleHookEvent);
+      handleHookLine(line, registry.values(), runtime.backend, handleHookEvent);
       return;
     }
-    handleCodexHookLine(line, registry.values(), handleHookEvent);
+    handleCodexHookLine(line, registry.values(), runtime.backend, handleHookEvent);
   });
 
   const recordInput = (paneId: string, at = new Date().toISOString()) => {

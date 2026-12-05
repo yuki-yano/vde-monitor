@@ -180,28 +180,11 @@ export const resolveProcessTty = (
   return normalizeTty(typeof result.stdout === "string" ? result.stdout : null);
 };
 
-export const resolveTmuxPane = (
-  env: NodeJS.ProcessEnv = process.env,
-  options: {
-    spawnSyncFn?: typeof spawnSync;
-  } = {},
-): string | null => {
-  const directPane = normalizeTmuxPane(env.TMUX_PANE);
-  if (directPane) {
-    return directPane;
-  }
-  const spawnSyncFn = options.spawnSyncFn ?? spawnSync;
-  const result = spawnSyncFn("tmux", ["display-message", "-p", "#{pane_id}"], {
-    encoding: "utf8",
-    env,
-    stdio: ["ignore", "pipe", "ignore"],
-    timeout: 1000,
-  });
-  if (result.error || result.status !== 0) {
-    return null;
-  }
-  return normalizeTmuxPane(typeof result.stdout === "string" ? result.stdout : null);
-};
+// Only trust the pane identity tmux exports into the agent's own environment.
+// Asking the tmux server for "the current pane" from a process outside tmux
+// returns whichever pane is active, which attributes foreign agents to it.
+export const resolveTmuxPane = (env: NodeJS.ProcessEnv = process.env): string | null =>
+  normalizeTmuxPane(env.TMUX_PANE);
 
 const normalizeExecutableToken = (command: string): string | null => {
   const firstToken = command.trim().split(/\s+/, 1)[0];

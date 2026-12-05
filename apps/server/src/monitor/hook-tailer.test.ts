@@ -10,7 +10,7 @@ describe("handleHookLine", () => {
 
   it("ignores invalid json", () => {
     const onHook = vi.fn();
-    const result = handleHookLine("{", panes, onHook);
+    const result = handleHookLine("{", panes, "tmux", onHook);
     expect(result).toBe(false);
     expect(onHook).not.toHaveBeenCalled();
   });
@@ -23,7 +23,7 @@ describe("handleHookLine", () => {
       session_id: "s1",
       payload: { raw: "" },
     };
-    const result = handleHookLine(JSON.stringify(event), panes, onHook);
+    const result = handleHookLine(JSON.stringify(event), panes, "tmux", onHook);
     expect(result).toBe(false);
     expect(onHook).not.toHaveBeenCalled();
   });
@@ -37,7 +37,7 @@ describe("handleHookLine", () => {
       tmux_pane: "2",
       payload: { raw: "" },
     };
-    const result = handleHookLine(JSON.stringify(event), panes, onHook);
+    const result = handleHookLine(JSON.stringify(event), panes, "tmux", onHook);
     expect(result).toBe(true);
     expect(onHook).toHaveBeenCalledWith({
       paneId: "2",
@@ -57,7 +57,7 @@ describe("handleHookLine", () => {
       tty: "tty1",
       payload: { raw: "" },
     };
-    const result = handleHookLine(JSON.stringify(event), panes, onHook);
+    const result = handleHookLine(JSON.stringify(event), panes, "tmux", onHook);
     expect(result).toBe(true);
     expect(onHook).toHaveBeenCalledWith({
       paneId: "1",
@@ -84,7 +84,7 @@ describe("handleCodexHookLine", () => {
       tmux_pane: "1",
       payload: { raw: "" },
     };
-    const result = handleCodexHookLine(JSON.stringify(event), panes, onHook);
+    const result = handleCodexHookLine(JSON.stringify(event), panes, "tmux", onHook);
     expect(result).toBe(false);
     expect(onHook).not.toHaveBeenCalled();
   });
@@ -98,7 +98,7 @@ describe("handleCodexHookLine", () => {
       tmux_pane: "2",
       payload: { raw: "" },
     };
-    const result = handleCodexHookLine(JSON.stringify(event), panes, onHook);
+    const result = handleCodexHookLine(JSON.stringify(event), panes, "tmux", onHook);
     expect(result).toBe(true);
     expect(onHook).toHaveBeenCalledWith({
       paneId: "2",
@@ -118,7 +118,7 @@ describe("handleCodexHookLine", () => {
       tty: "tty1",
       payload: { raw: "" },
     };
-    const result = handleCodexHookLine(JSON.stringify(event), panes, onHook);
+    const result = handleCodexHookLine(JSON.stringify(event), panes, "tmux", onHook);
     expect(result).toBe(true);
     expect(onHook).toHaveBeenCalledWith({
       paneId: "1",

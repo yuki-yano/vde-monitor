@@ -110,7 +110,7 @@ describe("monitor-utils", () => {
 
   it("maps hook to pane by tmux pane id first", () => {
     const panes = [{ paneId: "1", paneTty: "tty1", currentPath: "/tmp" }];
-    expect(mapHookToPane(panes, { tmux_pane: "1" })).toBe("1");
+    expect(mapHookToPane(panes, { tmux_pane: "1" }, "tmux")).toBe("1");
   });
 
   it("maps a cmux hook by controlling tty instead of a stale ambient surface id", () => {
@@ -119,10 +119,14 @@ describe("monitor-utils", () => {
       { paneId: "surface-2", paneTty: "/dev/tty2", currentPath: "/var" },
     ];
     expect(
-      mapHookToPane(panes, {
-        cmux_surface: "surface-2",
-        tty: "tty1",
-      }),
+      mapHookToPane(
+        panes,
+        {
+          cmux_surface: "surface-2",
+          tty: "tty1",
+        },
+        "cmux",
+      ),
     ).toBe("surface-1");
   });
 
@@ -132,20 +136,20 @@ describe("monitor-utils", () => {
       { paneId: "surface-2", paneTty: "/dev/tty1", currentPath: "/var" },
     ];
 
-    expect(mapHookToPane(panes, { cmux_surface: "surface-1" })).toBeNull();
-    expect(mapHookToPane(panes, { cmux_surface: "surface-1", tty: "tty1" })).toBeNull();
+    expect(mapHookToPane(panes, { cmux_surface: "surface-1" }, "cmux")).toBeNull();
+    expect(mapHookToPane(panes, { cmux_surface: "surface-1", tty: "tty1" }, "cmux")).toBeNull();
   });
 
   it("does not match a blank tty to a pane whose tty is missing", () => {
     const panes = [{ paneId: "surface-1", paneTty: null, currentPath: "/tmp" }];
 
-    expect(mapHookToPane(panes, { cmux_surface: "surface-1", tty: "  " })).toBeNull();
-    expect(mapHookToPane(panes, { tty: "  ", cwd: "/tmp" })).toBe("surface-1");
+    expect(mapHookToPane(panes, { cmux_surface: "surface-1", tty: "  " }, "cmux")).toBeNull();
+    expect(mapHookToPane(panes, { tty: "  ", cwd: "/tmp" }, "cmux")).toBe("surface-1");
   });
 
   it("maps hook to pane by herdr pane id before fallback matching", () => {
     const panes = [{ paneId: "wA:p1", paneTty: null, currentPath: "/tmp" }];
-    expect(mapHookToPane(panes, { herdr_pane: "wB:p2", cwd: "/tmp" })).toBe("wB:p2");
+    expect(mapHookToPane(panes, { herdr_pane: "wB:p2", cwd: "/tmp" }, "herdr")).toBe("wB:p2");
   });
 
   it("maps hook to pane by tty when unique", () => {
@@ -153,7 +157,7 @@ describe("monitor-utils", () => {
       { paneId: "1", paneTty: "tty1", currentPath: "/tmp" },
       { paneId: "2", paneTty: "tty2", currentPath: "/var" },
     ];
-    expect(mapHookToPane(panes, { tty: "tty2" })).toBe("2");
+    expect(mapHookToPane(panes, { tty: "tty2" }, "tmux")).toBe("2");
   });
 
   it("returns null when tty matches multiple panes", () => {
@@ -161,14 +165,22 @@ describe("monitor-utils", () => {
       { paneId: "1", paneTty: "tty1", currentPath: "/tmp" },
       { paneId: "2", paneTty: "tty1", currentPath: "/var" },
     ];
-    expect(mapHookToPane(panes, { tty: "tty1" })).toBeNull();
+    expect(mapHookToPane(panes, { tty: "tty1" }, "tmux")).toBeNull();
   });
 
-  it("maps hook to pane by cwd when unique", () => {
+  it("maps hook to pane by cwd when unique outside tmux", () => {
     const panes = [
       { paneId: "1", paneTty: "tty1", currentPath: "/tmp" },
       { paneId: "2", paneTty: "tty2", currentPath: "/var" },
     ];
-    expect(mapHookToPane(panes, { cwd: "/var" })).toBe("2");
+    expect(mapHookToPane(panes, { cwd: "/var" }, "wezterm")).toBe("2");
+  });
+
+  it("does not map a tmux hook without a pane id by cwd", () => {
+    const panes = [
+      { paneId: "1", paneTty: "tty1", currentPath: "/tmp" },
+      { paneId: "2", paneTty: "tty2", currentPath: "/var" },
+    ];
+    expect(mapHookToPane(panes, { cwd: "/var" }, "tmux")).toBeNull();
   });
 });

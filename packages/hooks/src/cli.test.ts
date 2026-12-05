@@ -150,18 +150,9 @@ describe("hooks cli helpers", () => {
     });
   });
 
-  it("resolves tmux pane from display-message when TMUX_PANE is missing", () => {
-    const pane = resolveTmuxPane(
-      {},
-      {
-        spawnSyncFn: (() => ({
-          status: 0,
-          stdout: "%77\n",
-        })) as unknown as typeof import("node:child_process").spawnSync,
-      },
-    );
-
-    expect(pane).toBe("%77");
+  it("resolves tmux pane only from TMUX_PANE", () => {
+    expect(resolveTmuxPane({ TMUX_PANE: " %77 " })).toBe("%77");
+    expect(resolveTmuxPane({})).toBeNull();
   });
 
   it("uses resolved tmux pane in extracted payload fields when env key is missing", () => {
