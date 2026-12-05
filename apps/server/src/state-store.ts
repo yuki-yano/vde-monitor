@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -369,10 +369,11 @@ export const saveState = (
     isRecord(content.repositoryActivity) && "savedAt" in content.repositoryActivity
       ? { ...content.repositoryActivity, savedAt: null }
       : content.repositoryActivity;
-  const contentKey = JSON.stringify({
-    ...content,
-    repositoryActivity: stableRepositoryActivity,
-  });
+  // Hash the key so callers keep a fixed-size digest instead of the whole
+  // serialized state between saves.
+  const contentKey = createHash("sha256")
+    .update(JSON.stringify({ ...content, repositoryActivity: stableRepositoryActivity }))
+    .digest("hex");
   if (options.skipIfContentKey != null && options.skipIfContentKey === contentKey) {
     return { written: false, contentKey };
   }
@@ -392,7 +393,7 @@ export const saveState = (
   const statePath = getStatePath();
   const temporaryPath = path.join(dir, `.state.json.${process.pid}.${randomUUID()}.tmp`);
   try {
-    fs.writeFileSync(temporaryPath, `${JSON.stringify(data, null, 2)}\n`, {
+    fs.writeFileSync(temporaryPath, `${JSON.stringify(data)}\n`, {
       encoding: "utf8",
       mode: 0o600,
     });

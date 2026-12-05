@@ -5,4 +5,5 @@ export type TimelineState = {
   sequence: number;
   now: () => Date;
   retentionMs: number;
+  maxEvents: number;
 };

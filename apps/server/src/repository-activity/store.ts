@@ -44,7 +44,16 @@ export type PersistedRepositoryActivity = {
 type StoreOptions = {
   now?: () => Date;
   retentionMs?: number;
+  maxIntervals?: number;
 };
+
+// Pane observations arrive on every poll for every pane, so pruning there must
+// not rescan the whole history each time. Retention is measured in days, so a
+// minute of extra retention between prunes is not observable.
+const PRUNE_INTERVAL_MS = 60_000;
+// Bounds persisted state size. Short agent runs can produce thousands of
+// intervals per day, so the 30 day retention alone does not bound the store.
+const DEFAULT_MAX_INTERVALS = 10_000;
 
 type ObservePaneInput = {
   paneId: string;
@@ -145,6 +154,8 @@ const mergeDuration = (intervals: Array<{ startedAtMs: number; endedAtMs: number
 export const createRepositoryActivityStore = (options: StoreOptions = {}) => {
   const now = options.now ?? (() => new Date());
   const retentionMs = options.retentionMs ?? RANGE_MS["30d"];
+  const maxIntervals = options.maxIntervals ?? DEFAULT_MAX_INTERVALS;
+  let lastPrunedAtMs: number | null = null;
   let trackingStartedAt = now().toISOString();
   let sequence = 0;
   const intervals: ActivityInterval[] = [];
@@ -154,27 +165,72 @@ export const createRepositoryActivityStore = (options: StoreOptions = {}) => {
   const gaps: CoverageGap[] = [];
   const openIntervalByPane = new Map<string, ActivityInterval>();
 
+  // Evicts the oldest closed intervals beyond the capacity and moves the
+  // tracking start past them, so ranges that reach into the evicted history
+  // report partial coverage instead of silently undercounting. Returns the
+  // retained intervals and the end of the evicted history, if any.
+  const evictOverflowIntervals = (retainedIntervals: ActivityInterval[]) => {
+    const overflow = retainedIntervals.length - maxIntervals;
+    if (overflow <= 0) return { retainedIntervals, evictedThroughMs: null };
+    const evicted = retainedIntervals
+      .flatMap((interval) => {
+        const endedAtMs = parseIsoToMs(interval.endedAt);
+        return endedAtMs == null ? [] : [{ interval, endedAtMs }];
+      })
+      .sort((left, right) => left.endedAtMs - right.endedAtMs)
+      .slice(0, overflow);
+    const evictedThroughMs = evicted.at(-1)?.endedAtMs;
+    if (evictedThroughMs == null) return { retainedIntervals, evictedThroughMs: null };
+    const trackingStartedAtMs = parseIsoToMs(trackingStartedAt) ?? evictedThroughMs;
+    trackingStartedAt = toIso(Math.max(trackingStartedAtMs, evictedThroughMs));
+    const evictedIntervals = new Set(evicted.map(({ interval }) => interval));
+    return {
+      retainedIntervals: retainedIntervals.filter((interval) => !evictedIntervals.has(interval)),
+      evictedThroughMs,
+    };
+  };
+
   const prune = (nowMs: number) => {
+    lastPrunedAtMs = nowMs;
     const thresholdMs = nowMs - retentionMs;
-    const retainedIntervals = intervals.filter((interval) => {
-      if (interval.endedAt == null) return true;
-      return (parseIsoToMs(interval.endedAt) ?? nowMs) >= thresholdMs;
-    });
+    const { retainedIntervals, evictedThroughMs } = evictOverflowIntervals(
+      intervals.filter((interval) => {
+        if (interval.endedAt == null) return true;
+        return (parseIsoToMs(interval.endedAt) ?? nowMs) >= thresholdMs;
+      }),
+    );
     intervals.splice(0, intervals.length, ...retainedIntervals);
     verifiedRunIds.clear();
     intervals.forEach((interval) => {
       if (interval.runId != null) verifiedRunIds.add(interval.runId);
     });
 
-    const retainedRuns = completedRuns.filter(
-      (run) => (parseIsoToMs(run.completedAt) ?? nowMs) >= thresholdMs,
-    );
+    // Completions inside the evicted history lost their intervals and would
+    // otherwise be reported as unverified.
+    const retainedRuns = completedRuns.filter((run) => {
+      const completedAtMs = parseIsoToMs(run.completedAt) ?? nowMs;
+      return (
+        completedAtMs >= thresholdMs &&
+        (evictedThroughMs == null || completedAtMs > evictedThroughMs)
+      );
+    });
     completedRuns.splice(0, completedRuns.length, ...retainedRuns);
     completedRunIds.clear();
     completedRuns.forEach((run) => completedRunIds.add(completionKey(run.epoch, run.runSeq)));
 
     const retainedGaps = gaps.filter((gap) => (parseIsoToMs(gap.endedAt) ?? nowMs) >= thresholdMs);
     gaps.splice(0, gaps.length, ...retainedGaps);
+  };
+
+  const pruneIfDue = (nowMs: number) => {
+    if (
+      lastPrunedAtMs != null &&
+      nowMs >= lastPrunedAtMs &&
+      nowMs - lastPrunedAtMs < PRUNE_INTERVAL_MS
+    ) {
+      return;
+    }
+    prune(nowMs);
   };
 
   const closeOpenInterval = (paneId: string, atMs: number) => {
@@ -194,13 +250,13 @@ export const createRepositoryActivityStore = (options: StoreOptions = {}) => {
     const current = openIntervalByPane.get(paneId);
     if (!running) {
       closeOpenInterval(paneId, atMs);
-      prune(nowMs);
+      pruneIfDue(nowMs);
       return;
     }
     const runWasPreviouslyVerified = runId != null && verifiedRunIds.has(runId);
     if (!verified && !runWasPreviouslyVerified) {
       closeOpenInterval(paneId, atMs);
-      prune(nowMs);
+      pruneIfDue(nowMs);
       return;
     }
     if (current?.repoRoot === repoRoot && current.runId === runId) return;
@@ -231,13 +287,13 @@ export const createRepositoryActivityStore = (options: StoreOptions = {}) => {
     intervals.push(interval);
     if (runId != null) verifiedRunIds.add(runId);
     openIntervalByPane.set(paneId, interval);
-    prune(nowMs);
+    pruneIfDue(nowMs);
   };
 
   const closePane = (paneId: string, at?: string) => {
     const nowMs = now().getTime();
     closeOpenInterval(paneId, Math.min(nowMs, resolveAtMs(at, nowMs)));
-    prune(nowMs);
+    pruneIfDue(nowMs);
   };
 
   const recordCompletedRun = ({ epoch, runSeq, repoRoot, source, at }: RecordCompletedRunInput) => {
@@ -253,7 +309,7 @@ export const createRepositoryActivityStore = (options: StoreOptions = {}) => {
       source,
     });
     completedRunIds.add(key);
-    prune(nowMs);
+    pruneIfDue(nowMs);
   };
 
   const recordCoverageGap = ({ startedAt, endedAt }: RecordCoverageGapInput) => {
@@ -278,7 +334,7 @@ export const createRepositoryActivityStore = (options: StoreOptions = {}) => {
     });
     retained.push({ startedAt: toIso(startedAtMs), endedAt: toIso(endedAtMs) });
     gaps.splice(0, gaps.length, ...retained);
-    prune(nowMs);
+    pruneIfDue(nowMs);
   };
 
   const serialize = (): PersistedRepositoryActivity => {

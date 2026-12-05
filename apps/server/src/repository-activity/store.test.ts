@@ -404,4 +404,47 @@ describe("createRepositoryActivityStore", () => {
       agentTimeMs: 20_000,
     });
   });
+  it("evicts the oldest closed intervals beyond capacity and reports them as a coverage gap", () => {
+    let nowMs = Date.parse("2026-07-11T00:00:00.000Z");
+    const store = createRepositoryActivityStore({ now: () => new Date(nowMs), maxIntervals: 2 });
+    const runFor = (paneId: string, runId: string, durationMs: number | null) => {
+      store.observePane({
+        paneId,
+        running: true,
+        repoRoot: "/work/a",
+        runId,
+        verified: true,
+        at: at(nowMs),
+      });
+      if (durationMs == null) return;
+      nowMs += durationMs;
+      store.closePane(paneId, at(nowMs));
+    };
+    runFor("%1", "epoch-a:1", 10_000);
+    const evictedEndedAt = at(nowMs);
+    store.recordCompletedRun({
+      epoch: "epoch-a",
+      runSeq: 1,
+      repoRoot: "/work/a",
+      source: "hook:stop",
+      at: evictedEndedAt,
+    });
+    nowMs += 1_000;
+    runFor("%1", "epoch-b:1", 10_000);
+    nowMs += 1_000;
+    runFor("%2", "epoch-c:1", null);
+    nowMs += 5_000;
+
+    expect(store.serialize().intervals.map((interval) => interval.runId)).toEqual([
+      "epoch-b:1",
+      "epoch-c:1",
+    ]);
+    const activity = store.getActivity("24h");
+    expect(activity.coverage).toMatchObject({
+      status: "partial",
+      trackingStartedAt: evictedEndedAt,
+      unverifiedCompletedRunCount: 0,
+    });
+    expect(activity.items[0]).toMatchObject({ agentTimeMs: 15_000, completedRunCount: 0 });
+  });
 });

@@ -647,4 +647,63 @@ describe("createSessionTimelineStore", () => {
     expect(timeline.items[0]?.reason).toBe("new-running");
     expect(timeline.items[1]?.reason).toBe("waiting");
   });
+  it("evicts the oldest closed events across panes beyond capacity", () => {
+    const clock = nowAt;
+    clock.set("2026-02-06T07:00:00.000Z");
+    const store = createSessionTimelineStore({ now: clock.now, maxEvents: 2 });
+
+    store.record({ paneId: "%a", state: "RUNNING", reason: "old", at: "2026-02-06T06:00:00.000Z" });
+    store.record({ paneId: "%b", state: "RUNNING", reason: "b", at: "2026-02-06T06:05:00.000Z" });
+    store.record({ paneId: "%a", state: "SHELL", reason: "new", at: "2026-02-06T06:10:00.000Z" });
+
+    const persisted = store.serialize();
+    expect(persisted["%a"]?.map((event) => event.reason)).toEqual(["new"]);
+    expect(persisted["%b"]?.map((event) => event.reason)).toEqual(["b"]);
+  });
+
+  it("merges touching identical events left by a dropped zero-duration event on restore", () => {
+    const clock = nowAt;
+    clock.set("2026-02-06T08:00:00.000Z");
+    const event = {
+      paneId: "%merge",
+      reason: "shell",
+      repoRoot: null,
+      source: "poll" as const,
+    };
+    const store = createSessionTimelineStore({ now: clock.now });
+    store.restore({
+      "%merge": [
+        {
+          ...event,
+          id: "%merge:1:1",
+          state: "SHELL",
+          startedAt: "2026-02-06T07:00:00.000Z",
+          endedAt: "2026-02-06T07:10:00.000Z",
+        },
+        {
+          ...event,
+          id: "%merge:2:2",
+          state: "RUNNING",
+          startedAt: "2026-02-06T07:10:00.000Z",
+          endedAt: "2026-02-06T07:10:00.000Z",
+        },
+        {
+          ...event,
+          id: "%merge:3:3",
+          state: "SHELL",
+          startedAt: "2026-02-06T07:10:00.000Z",
+          endedAt: null,
+        },
+      ],
+    });
+
+    expect(store.serialize()["%merge"]).toEqual([
+      expect.objectContaining({
+        id: "%merge:1:1",
+        state: "SHELL",
+        startedAt: "2026-02-06T07:00:00.000Z",
+        endedAt: null,
+      }),
+    ]);
+  });
 });

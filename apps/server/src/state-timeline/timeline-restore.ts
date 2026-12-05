@@ -32,7 +32,7 @@ export const parseSequenceFromId = (id: string): number => {
 
 /**
  * Pure function: normalises raw persisted events for a single pane into a sorted,
- * gap-free list of TimelineEvents. Returns the normalised events and the highest
+ * gap-free list of TimelineEvents, merging touching events with identical attributes. Returns the normalised events and the highest
  * sequence number seen (so the store can update its global sequence counter).
  */
 export const normalizeRestoredPaneEvents = (
@@ -91,6 +91,22 @@ export const normalizeRestoredPaneEvents = (
       endedAtMs = Math.max(endedAtMs, startedAtMs);
     }
     if (endedAtMs != null && endedAtMs === startedAtMs) {
+      return;
+    }
+    // Dropping a zero-duration event can leave two identical events touching;
+    // they describe one continuous state, so extend the previous one.
+    const previous = restored.at(-1);
+    if (
+      previous != null &&
+      previous.endedAt === toIso(startedAtMs) &&
+      previous.state === event.state &&
+      previous.reason === event.reason &&
+      previous.source === event.source &&
+      previous.repoRoot === event.repoRoot
+    ) {
+      previous.endedAt = endedAtMs == null ? null : toIso(endedAtMs);
+      maxSequence = Math.max(maxSequence, parseSequenceFromId(event.id));
+      lastBoundaryMs = endedAtMs ?? startedAtMs;
       return;
     }
     restored.push({

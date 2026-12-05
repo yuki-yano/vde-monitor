@@ -1,4 +1,7 @@
-const DEFAULT_SAVE_COALESCE_MS = 3000;
+// The monitor loop requests a save on nearly every poll, and every save rewrites
+// and fsyncs the whole state file. Coalesce those requests into at most one
+// write per interval; user-authored changes flush immediately via flush().
+const DEFAULT_SAVE_COALESCE_MS = 30_000;
 
 type CreateStateSaveSchedulerOptions = {
   save: () => void;

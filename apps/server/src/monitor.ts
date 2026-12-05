@@ -341,10 +341,15 @@ export const createSessionMonitor = (
   const savePersistedState = () => {
     stateSaveScheduler.schedule();
   };
+  // Rare user-authored edits must not wait for the coalescing interval.
+  const savePersistedStateNow = () => {
+    stateSaveScheduler.schedule();
+    stateSaveScheduler.flush();
+  };
   const repoNotesService = createRepoNotesService({
     registry,
     repoNotes,
-    savePersistedState,
+    savePersistedState: savePersistedStateNow,
   });
   const paneUpdateService = createPaneUpdateService({
     inspector,
@@ -398,7 +403,7 @@ export const createSessionMonitor = (
     }
     const next = { ...existing, customTitle: title };
     registry.update(next);
-    savePersistedState();
+    savePersistedStateNow();
   };
 
   const handleHookEvent = (context: HookEventContext) => {

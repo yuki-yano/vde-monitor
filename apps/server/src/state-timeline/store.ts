@@ -1,4 +1,9 @@
-import { type ClosePaneInput, closePane as closePaneEvent, prunePane } from "./prune";
+import {
+  type ClosePaneInput,
+  closePane as closePaneEvent,
+  evictOverflowEvents,
+  prunePane,
+} from "./prune";
 import {
   DEFAULT_RETENTION_MS,
   type GetRepoTimelineInput,
@@ -17,7 +22,12 @@ import type { TimelineState } from "./types";
 type StoreOptions = {
   now?: () => Date;
   retentionMs?: number;
+  maxEvents?: number;
 };
+
+// Bounds persisted state size; retention alone lets busy panes accumulate
+// tens of thousands of events.
+const DEFAULT_MAX_EVENTS = 10_000;
 
 export const createSessionTimelineStore = (options: StoreOptions = {}) => {
   const timelineState: TimelineState = {
@@ -25,6 +35,7 @@ export const createSessionTimelineStore = (options: StoreOptions = {}) => {
     sequence: 0,
     now: options.now ?? (() => new Date()),
     retentionMs: options.retentionMs ?? DEFAULT_RETENTION_MS,
+    maxEvents: options.maxEvents ?? DEFAULT_MAX_EVENTS,
   };
 
   const record = (input: RecordStateTransitionInput) => recordStateTransition(timelineState, input);
@@ -44,6 +55,7 @@ export const createSessionTimelineStore = (options: StoreOptions = {}) => {
     timelineState.eventsByPane.forEach((_events, paneId) => {
       prunePane(timelineState, paneId, nowMs);
     });
+    evictOverflowEvents(timelineState);
     const output: SessionTimelinePersistedEvents = {};
     timelineState.eventsByPane.forEach((events, paneId) => {
       if (events.length === 0) {
@@ -84,6 +96,7 @@ export const createSessionTimelineStore = (options: StoreOptions = {}) => {
     timelineState.eventsByPane.forEach((_events, paneId) => {
       prunePane(timelineState, paneId, nowMs);
     });
+    evictOverflowEvents(timelineState);
   };
 
   return {

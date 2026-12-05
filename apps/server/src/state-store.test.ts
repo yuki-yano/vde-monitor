@@ -209,7 +209,9 @@ describe("state-store timeline persistence", () => {
       },
     );
 
-    const parsed = JSON.parse(fileContents.get(statePath) ?? "{}");
+    const written = fileContents.get(statePath) ?? "{}";
+    expect(written).not.toContain("\n ");
+    const parsed = JSON.parse(written);
     expect(parsed.version).toBe(3);
     expect(parsed.sessions["pane-1"].state).toBeUndefined();
     expect(parsed.sessions["pane-1"]).toMatchObject({
