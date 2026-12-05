@@ -33,7 +33,7 @@ Japanese version: [`README.ja.md`](README.ja.md)
 
 ## Requirements
 
-- Node.js `24.11+`
+- Node.js `24.15+`
 - tmux `2.0+`, WezTerm with `wezterm cli`, herdr `0.7.1+`, or cmux `0.64.17+`
 - cmux requires macOS 14 or later
 - Worktree integration requires [`vde-worktree`](https://github.com/yuki-yano/vde-worktree) CLI (`vw`) and is unavailable when `vw` snapshot cannot be resolved
@@ -428,7 +428,7 @@ Current limitations:
 
 - Token: `~/.vde-monitor/token.json`
 - Running-server ownership: `~/.vde-monitor/server-runtimes/server-runtime.<pid>.<instance>.json`
-- Session/timeline persistence: `~/.vde-monitor/state.json`
+- Session/timeline persistence: `~/.vde-monitor/state.db` (SQLite, WAL mode)
 - Push VAPID keys: `~/.vde-monitor/push-vapid.json`
 - Push subscriptions: `~/.vde-monitor/notifications.json`
 - Hook event logs: `~/.vde-monitor/events/<server-key>/claude.jsonl`, `~/.vde-monitor/events/<server-key>/codex.jsonl`

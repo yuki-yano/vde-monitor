@@ -1,3 +1,5 @@
+import type { ChangeSet } from "../utils/change-set";
+
 import type { TimelineEvent } from "./timeline-restore";
 
 export type TimelineState = {
@@ -5,5 +7,5 @@ export type TimelineState = {
   sequence: number;
   now: () => Date;
   retentionMs: number;
-  maxEvents: number;
+  changes: ChangeSet<TimelineEvent>;
 };

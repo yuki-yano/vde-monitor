@@ -33,7 +33,7 @@ Codex CLI / Claude Code ワークフロー向けに設計されており、デ�
 
 ## 要件
 
-- Node.js `24.11+`
+- Node.js `24.15+`
 - tmux `2.0+`、`wezterm cli` が使える WezTerm、herdr `0.7.1+`、または cmux `0.64.17+`
 - cmux は macOS 14 以降が必要
 - worktree 連携は [`vde-worktree`](https://github.com/yuki-yano/vde-worktree) CLI（`vw`）前提で、`vw` の snapshot が取れない場合は利用不可
@@ -375,7 +375,7 @@ fallback しません。
 ## ランタイムデータの保存先
 
 - Token: `~/.vde-monitor/token.json`
-- セッション / タイムライン永続化: `~/.vde-monitor/state.json`
+- セッション / タイムライン永続化: `~/.vde-monitor/state.db`（SQLite、WAL モード）
 - Push VAPID鍵: `~/.vde-monitor/push-vapid.json`
 - Push購読情報: `~/.vde-monitor/notifications.json`
 - Hook イベントログ: `~/.vde-monitor/events/<server-key>/claude.jsonl`

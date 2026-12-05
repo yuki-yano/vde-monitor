@@ -6,9 +6,10 @@ import type {
 } from "@vde-monitor/shared";
 
 import { RANGE_MS } from "../state-timeline/query";
+import { createChangeSet } from "../utils/change-set";
 import { parseIsoToMs } from "../utils/time";
 
-type ActivityInterval = {
+export type ActivityInterval = {
   id: string;
   paneId: string;
   repoRoot: string | null;
@@ -18,7 +19,7 @@ type ActivityInterval = {
   endedAt: string | null;
 };
 
-type CompletedRun = {
+export type CompletedRun = {
   epoch: string;
   runSeq: number;
   repoRoot: string | null;
@@ -28,14 +29,15 @@ type CompletedRun = {
 
 type ReliableCompletionSource = "hook:stop" | "herdr:done";
 
-type CoverageGap = {
+export type CoverageGap = {
   startedAt: string;
   endedAt: string;
 };
 
 export type PersistedRepositoryActivity = {
   trackingStartedAt: string;
-  savedAt: string;
+  // Null until the first save after the store was created.
+  savedAt: string | null;
   intervals: ActivityInterval[];
   completedRuns: CompletedRun[];
   gaps: CoverageGap[];
@@ -89,45 +91,9 @@ const toIso = (ms: number) => new Date(ms).toISOString();
 
 const resolveAtMs = (at: string | undefined, fallbackMs: number) => parseIsoToMs(at) ?? fallbackMs;
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  value != null && typeof value === "object" && !Array.isArray(value);
-
-const isActivityInterval = (value: unknown): value is ActivityInterval => {
-  if (!isRecord(value)) return false;
-  return (
-    typeof value.id === "string" &&
-    typeof value.paneId === "string" &&
-    (value.repoRoot == null || typeof value.repoRoot === "string") &&
-    (value.runId == null || typeof value.runId === "string") &&
-    value.verified === true &&
-    parseIsoToMs(typeof value.startedAt === "string" ? value.startedAt : null) != null &&
-    (value.endedAt == null ||
-      parseIsoToMs(typeof value.endedAt === "string" ? value.endedAt : null) != null)
-  );
-};
-
-const isCompletedRun = (value: unknown): value is CompletedRun => {
-  if (!isRecord(value)) return false;
-  return (
-    typeof value.epoch === "string" &&
-    value.epoch.length > 0 &&
-    typeof value.runSeq === "number" &&
-    Number.isSafeInteger(value.runSeq) &&
-    value.runSeq > 0 &&
-    (value.repoRoot == null || typeof value.repoRoot === "string") &&
-    (value.source === "hook:stop" || value.source === "herdr:done") &&
-    parseIsoToMs(typeof value.completedAt === "string" ? value.completedAt : null) != null
-  );
-};
-
 const completionKey = (epoch: string, runSeq: number) => `${epoch}\0${String(runSeq)}`;
 
-const isCoverageGap = (value: unknown): value is CoverageGap => {
-  if (!isRecord(value)) return false;
-  const startedAtMs = parseIsoToMs(typeof value.startedAt === "string" ? value.startedAt : null);
-  const endedAtMs = parseIsoToMs(typeof value.endedAt === "string" ? value.endedAt : null);
-  return startedAtMs != null && endedAtMs != null && endedAtMs >= startedAtMs;
-};
+const gapKey = (gap: CoverageGap) => `${gap.startedAt}\0${gap.endedAt}`;
 
 const mergeDuration = (intervals: Array<{ startedAtMs: number; endedAtMs: number }>) => {
   if (intervals.length === 0) return 0;
@@ -164,6 +130,11 @@ export const createRepositoryActivityStore = (options: StoreOptions = {}) => {
   const verifiedRunIds = new Set<string>();
   const gaps: CoverageGap[] = [];
   const openIntervalByPane = new Map<string, ActivityInterval>();
+  const changes = {
+    intervals: createChangeSet<ActivityInterval>(),
+    completedRuns: createChangeSet<CompletedRun>(),
+    gaps: createChangeSet<CoverageGap>(),
+  };
 
   // Evicts the oldest closed intervals beyond the capacity and moves the
   // tracking start past them, so ranges that reach into the evicted history
@@ -199,6 +170,12 @@ export const createRepositoryActivityStore = (options: StoreOptions = {}) => {
         return (parseIsoToMs(interval.endedAt) ?? nowMs) >= thresholdMs;
       }),
     );
+    if (retainedIntervals.length !== intervals.length) {
+      const retainedSet = new Set(retainedIntervals);
+      intervals.forEach((interval) => {
+        if (!retainedSet.has(interval)) changes.intervals.remove(interval.id, interval);
+      });
+    }
     intervals.splice(0, intervals.length, ...retainedIntervals);
     verifiedRunIds.clear();
     intervals.forEach((interval) => {
@@ -209,16 +186,21 @@ export const createRepositoryActivityStore = (options: StoreOptions = {}) => {
     // otherwise be reported as unverified.
     const retainedRuns = completedRuns.filter((run) => {
       const completedAtMs = parseIsoToMs(run.completedAt) ?? nowMs;
-      return (
+      const retained =
         completedAtMs >= thresholdMs &&
-        (evictedThroughMs == null || completedAtMs > evictedThroughMs)
-      );
+        (evictedThroughMs == null || completedAtMs > evictedThroughMs);
+      if (!retained) changes.completedRuns.remove(completionKey(run.epoch, run.runSeq), run);
+      return retained;
     });
     completedRuns.splice(0, completedRuns.length, ...retainedRuns);
     completedRunIds.clear();
     completedRuns.forEach((run) => completedRunIds.add(completionKey(run.epoch, run.runSeq)));
 
-    const retainedGaps = gaps.filter((gap) => (parseIsoToMs(gap.endedAt) ?? nowMs) >= thresholdMs);
+    const retainedGaps = gaps.filter((gap) => {
+      const retained = (parseIsoToMs(gap.endedAt) ?? nowMs) >= thresholdMs;
+      if (!retained) changes.gaps.remove(gapKey(gap), gap);
+      return retained;
+    });
     gaps.splice(0, gaps.length, ...retainedGaps);
   };
 
@@ -239,6 +221,7 @@ export const createRepositoryActivityStore = (options: StoreOptions = {}) => {
     const startedAtMs = parseIsoToMs(current.startedAt) ?? atMs;
     const endedAtMs = Math.max(startedAtMs, atMs);
     current.endedAt = toIso(endedAtMs);
+    changes.intervals.upsert(current.id, current);
     openIntervalByPane.delete(paneId);
     return endedAtMs;
   };
@@ -285,6 +268,7 @@ export const createRepositoryActivityStore = (options: StoreOptions = {}) => {
       endedAt: null,
     };
     intervals.push(interval);
+    changes.intervals.upsert(interval.id, interval);
     if (runId != null) verifiedRunIds.add(runId);
     openIntervalByPane.set(paneId, interval);
     pruneIfDue(nowMs);
@@ -301,13 +285,15 @@ export const createRepositoryActivityStore = (options: StoreOptions = {}) => {
     const key = completionKey(epoch, runSeq);
     if (completedRunIds.has(key)) return;
     const nowMs = now().getTime();
-    completedRuns.push({
+    const run: CompletedRun = {
       epoch,
       runSeq,
       repoRoot,
       completedAt: toIso(Math.min(nowMs, resolveAtMs(at, nowMs))),
       source,
-    });
+    };
+    completedRuns.push(run);
+    changes.completedRuns.upsert(key, run);
     completedRunIds.add(key);
     pruneIfDue(nowMs);
   };
@@ -331,8 +317,11 @@ export const createRepositoryActivityStore = (options: StoreOptions = {}) => {
       }
       startedAtMs = Math.min(startedAtMs, gapStartMs);
       endedAtMs = Math.max(endedAtMs, gapEndMs);
+      changes.gaps.remove(gapKey(gap), gap);
     });
-    retained.push({ startedAt: toIso(startedAtMs), endedAt: toIso(endedAtMs) });
+    const merged = { startedAt: toIso(startedAtMs), endedAt: toIso(endedAtMs) };
+    retained.push(merged);
+    changes.gaps.upsert(gapKey(merged), merged);
     gaps.splice(0, gaps.length, ...retained);
     pruneIfDue(nowMs);
   };
@@ -349,54 +338,49 @@ export const createRepositoryActivityStore = (options: StoreOptions = {}) => {
     };
   };
 
-  const restore = (value: unknown) => {
+  const restore = (persisted: PersistedRepositoryActivity | null) => {
     intervals.splice(0);
     completedRuns.splice(0);
     gaps.splice(0);
     completedRunIds.clear();
     verifiedRunIds.clear();
     openIntervalByPane.clear();
+    changes.intervals.clear();
+    changes.completedRuns.clear();
+    changes.gaps.clear();
     sequence = 0;
     const restoredAtMs = now().getTime();
     trackingStartedAt = toIso(restoredAtMs);
-    if (!isRecord(value)) return;
-    const persistedTrackingStartedAtMs = parseIsoToMs(
-      typeof value.trackingStartedAt === "string" ? value.trackingStartedAt : null,
-    );
-    const savedAtMs = parseIsoToMs(typeof value.savedAt === "string" ? value.savedAt : null);
-    if (
-      persistedTrackingStartedAtMs == null ||
-      savedAtMs == null ||
-      !Array.isArray(value.intervals) ||
-      !Array.isArray(value.completedRuns) ||
-      !Array.isArray(value.gaps) ||
-      !value.intervals.every(isActivityInterval) ||
-      !value.completedRuns.every(isCompletedRun) ||
-      !value.gaps.every(isCoverageGap)
-    ) {
-      return;
+    if (persisted == null) return;
+    const persistedTrackingStartedAtMs = parseIsoToMs(persisted.trackingStartedAt);
+    if (persistedTrackingStartedAtMs != null) {
+      trackingStartedAt = toIso(Math.min(persistedTrackingStartedAtMs, restoredAtMs));
     }
-    trackingStartedAt = toIso(Math.min(persistedTrackingStartedAtMs, restoredAtMs));
-    value.intervals.forEach((rawInterval) => {
-      const interval = { ...rawInterval };
+    const savedAtMs = parseIsoToMs(persisted.savedAt);
+    persisted.intervals.forEach((loaded) => {
+      const interval = { ...loaded };
       if (interval.endedAt == null) {
-        const startedAtMs = parseIsoToMs(interval.startedAt) ?? savedAtMs;
-        interval.endedAt = toIso(Math.max(startedAtMs, Math.min(savedAtMs, restoredAtMs)));
+        const startedAtMs = parseIsoToMs(interval.startedAt) ?? restoredAtMs;
+        const closedAtMs = Math.min(savedAtMs ?? restoredAtMs, restoredAtMs);
+        interval.endedAt = toIso(Math.max(startedAtMs, closedAtMs));
+        changes.intervals.upsert(interval.id, interval);
       }
       intervals.push(interval);
       if (interval.runId != null) verifiedRunIds.add(interval.runId);
       const parsedSequence = Number.parseInt(interval.id.split(":").at(-1) ?? "0", 10);
       if (Number.isSafeInteger(parsedSequence)) sequence = Math.max(sequence, parsedSequence);
     });
-    value.completedRuns.forEach((run) => {
+    persisted.completedRuns.forEach((run) => {
       const key = completionKey(run.epoch, run.runSeq);
       if (completedRunIds.has(key)) return;
       completedRunIds.add(key);
       completedRuns.push({ ...run });
     });
-    value.gaps.forEach((gap) => gaps.push({ ...gap }));
-    if (restoredAtMs > savedAtMs) {
-      gaps.push({ startedAt: toIso(savedAtMs), endedAt: toIso(restoredAtMs) });
+    persisted.gaps.forEach((gap) => gaps.push({ ...gap }));
+    if (savedAtMs != null && restoredAtMs > savedAtMs) {
+      const restartGap = { startedAt: toIso(savedAtMs), endedAt: toIso(restoredAtMs) };
+      gaps.push(restartGap);
+      changes.gaps.upsert(gapKey(restartGap), restartGap);
     }
     prune(restoredAtMs);
   };
@@ -515,5 +499,7 @@ export const createRepositoryActivityStore = (options: StoreOptions = {}) => {
     serialize,
     restore,
     getActivity,
+    getTrackingStartedAt: () => trackingStartedAt,
+    changes,
   };
 };

@@ -11,7 +11,7 @@
   "type": "module",
   "packageManager": "pnpm@10.34.7",
   "engines": {
-    "node": ">=24.11.0"
+    "node": ">=24.15.0"
   },
   "bin": {
     "vde-monitor": "dist/index.js",

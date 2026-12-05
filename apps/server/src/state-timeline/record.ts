@@ -61,10 +61,11 @@ export const recordStateTransition = (
       }
       const closeAtMs = Math.max(lastStartMs, atMs);
       last.endedAt = toIso(closeAtMs);
+      timelineState.changes.upsert(last.id, last);
     }
   }
 
-  events.push({
+  const event: TimelineEvent = {
     id: nextId(timelineState, paneId, atMs),
     paneId,
     state,
@@ -73,6 +74,8 @@ export const recordStateTransition = (
     startedAt: toIso(atMs),
     endedAt: null,
     source,
-  });
+  };
+  events.push(event);
+  timelineState.changes.upsert(event.id, event);
   prunePane(timelineState, paneId, nowMs);
 };

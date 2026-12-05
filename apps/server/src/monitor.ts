@@ -18,7 +18,6 @@ import { createPaneObservationCoordinator } from "./monitor/pane-observation-coo
 import { createPaneLogManager } from "./monitor/pane-log-manager";
 import { createPaneStateStore } from "./monitor/pane-state";
 import { createPaneUpdateService } from "./monitor/pane-update-service";
-import { createStateSaveHeartbeat } from "./monitor/state-save-heartbeat";
 import { createStateSaveScheduler } from "./monitor/state-save-scheduler";
 import { createMonitorRuntimeMarker, resolveProcessStartedAt } from "./monitor/runtime-marker";
 import {
@@ -33,15 +32,18 @@ import { createRepoNotesService } from "./repo-notes/service";
 import { createRepoNotesStore } from "./repo-notes/store";
 import { createRepositoryActivityStore } from "./repository-activity/store";
 import { createSessionRegistry } from "./session-registry";
-import { restorePersistedState, saveState } from "./state-store";
+import { buildPersistedSessions, openStateDatabase } from "./state-store";
 import { createSessionTimelineStore } from "./state-timeline/store";
 
 const baseDir = path.join(os.homedir(), ".vde-monitor");
 
-const STATE_SAVE_HEARTBEAT_MS = 60_000;
+// Restart recovery closes open activity at saved_at, so it is refreshed even
+// while nothing else changes.
+const SAVED_AT_HEARTBEAT_MS = 60_000;
 
 type CreateSessionMonitorOptions = {
   onSessionTransition?: (event: SessionTransitionEvent) => void | Promise<void>;
+  stateDbPath?: string;
 };
 
 export const detachOwnedPipesForShutdown = async ({
@@ -258,7 +260,8 @@ export const createSessionMonitor = (
   };
   const paneStates = createPaneStateStore();
   const customTitles = new Map<string, string>();
-  const restoredState = restorePersistedState();
+  const stateDatabase = openStateDatabase(options.stateDbPath ?? path.join(baseDir, "state.db"));
+  const restoredState = stateDatabase.restored;
   const restored = restoredState.sessions;
   const retainedRestoredSessions = new Map(restored);
   const restoredTimeline = restoredState.timeline;
@@ -300,30 +303,35 @@ export const createSessionMonitor = (
     stateTimeline,
   });
 
-  let lastSavedContentKey: string | null = null;
-  const saveHeartbeat = createStateSaveHeartbeat({ intervalMs: STATE_SAVE_HEARTBEAT_MS });
+  let stateDatabaseClosed = false;
+  let durableSaveRequested = false;
   const persistStateNow = () => {
+    // Writers can still fire after shutdown closed the database.
+    if (stateDatabaseClosed) return;
     const runtimeStateByPaneId = new Map(
       registry.values().map((session) => {
         const state = paneStates.get(session.paneId);
         return [session.paneId, resolvePersistedSessionRuntimeState(state)] as const;
       }),
     );
-    // Write periodically even when content is unchanged so the persisted
-    // repositoryActivity checkpoint stays fresh and restart coverage gaps
-    // stay bounded by the heartbeat interval.
-    const result = saveState(registry.values(), {
-      runtimeStateByPaneId,
-      retainedSessions: retainedRestoredSessions,
-      timeline: stateTimeline.serialize(),
-      repoNotes: repoNotes.serialize(),
-      repositoryActivity: repositoryActivity.serialize(),
-      skipIfContentKey: saveHeartbeat.isDue() ? null : lastSavedContentKey,
-    });
-    lastSavedContentKey = result.contentKey;
-    if (result.written) {
-      saveHeartbeat.markWritten();
-    }
+    stateTimeline.pruneExpired();
+    stateDatabase.write(
+      {
+        savedAt: new Date().toISOString(),
+        sessions: buildPersistedSessions(registry.values(), {
+          runtimeStateByPaneId,
+          retainedSessions: retainedRestoredSessions,
+        }),
+        repoNotes: repoNotes.changes,
+        timeline: stateTimeline.changes,
+        repositoryActivity: {
+          trackingStartedAt: repositoryActivity.getTrackingStartedAt(),
+          ...repositoryActivity.changes,
+        },
+      },
+      { durable: durableSaveRequested },
+    );
+    durableSaveRequested = false;
   };
   const warnFinalStateFlushFailure = () => {
     console.warn(
@@ -341,10 +349,26 @@ export const createSessionMonitor = (
   const savePersistedState = () => {
     stateSaveScheduler.schedule();
   };
-  // Rare user-authored edits must not wait for the coalescing interval.
+  // Rare user-authored edits must not wait for the coalescing interval and
+  // must survive a power loss once acknowledged.
   const savePersistedStateNow = () => {
+    durableSaveRequested = true;
     stateSaveScheduler.schedule();
     stateSaveScheduler.flush();
+  };
+  // Restore normalizes the loaded history; persist that result once.
+  stateSaveScheduler.schedule();
+  stateSaveScheduler.flush();
+  let savedAtHeartbeat: ReturnType<typeof setInterval> | null = null;
+  const closeStateDatabase = () => {
+    if (stateDatabaseClosed) return;
+    stateDatabaseClosed = true;
+    try {
+      stateDatabase.close();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`[vde-monitor] failed to close state database: ${message}`);
+    }
   };
   const repoNotesService = createRepoNotesService({
     registry,
@@ -522,6 +546,11 @@ export const createSessionMonitor = (
         await updateFromPanes();
         hookEventDispatcher.activate();
         monitorLoop.start();
+        savedAtHeartbeat = setInterval(() => {
+          stateSaveScheduler.schedule();
+          stateSaveScheduler.flush();
+        }, SAVED_AT_HEARTBEAT_MS);
+        savedAtHeartbeat.unref();
       },
       // A failed start can occur after timers, tailers, or a Herdr subscription
       // have already been created. Reuse the full shutdown path so a rejected
@@ -533,6 +562,10 @@ export const createSessionMonitor = (
   const stop = (): Promise<void> => {
     if (stopPromise != null) return stopPromise;
     monitorLoop.stop();
+    if (savedAtHeartbeat != null) {
+      clearInterval(savedAtHeartbeat);
+      savedAtHeartbeat = null;
+    }
     logActivity.stop();
     observationCoordinator.dispose();
     paneUpdateService.dispose();
@@ -564,6 +597,10 @@ export const createSessionMonitor = (
         ),
         detachOwnedPipe: paneLogManager.detachOwnedPipe,
       });
+      // Teardown writers persist immediately through the disposed scheduler;
+      // this flush only retries one that failed, then the database closes.
+      stateSaveScheduler.flush();
+      closeStateDatabase();
     })();
     return stopPromise;
   };

@@ -19,50 +19,21 @@ export const prunePane = (timelineState: TimelineState, paneId: string, nowMs: n
     return;
   }
   const thresholdMs = nowMs - timelineState.retentionMs;
-  const retained = events.filter((event) => {
-    if (!event.endedAt) {
-      return true;
-    }
+  const isExpired = (event: TimelineEvent) => {
     const endedAtMs = parseIsoToMs(event.endedAt);
-    if (endedAtMs == null) {
-      return true;
-    }
-    return endedAtMs >= thresholdMs;
-  });
-
-  events.splice(0, events.length, ...retained);
-};
-
-// Evicts the oldest closed events across all panes once the store holds more
-// than `maxEvents`. Open events are the current state of a pane and are kept.
-export const evictOverflowEvents = (timelineState: TimelineState) => {
-  let total = 0;
-  timelineState.eventsByPane.forEach((events) => {
-    total += events.length;
-  });
-  const overflow = total - timelineState.maxEvents;
-  if (overflow <= 0) {
+    return endedAtMs != null && endedAtMs < thresholdMs;
+  };
+  if (!events.some(isExpired)) {
     return;
   }
-  const closed: Array<{ event: TimelineEvent; endedAtMs: number }> = [];
-  timelineState.eventsByPane.forEach((events) => {
-    events.forEach((event) => {
-      const endedAtMs = parseIsoToMs(event.endedAt);
-      if (endedAtMs != null) {
-        closed.push({ event, endedAtMs });
-      }
-    });
-  });
-  closed.sort((left, right) => left.endedAtMs - right.endedAtMs);
-  const evicted = new Set(closed.slice(0, overflow).map(({ event }) => event));
-  timelineState.eventsByPane.forEach((events, paneId) => {
-    const retained = events.filter((event) => !evicted.has(event));
-    if (retained.length === 0) {
-      timelineState.eventsByPane.delete(paneId);
-      return;
+  const retained = events.filter((event) => {
+    if (!isExpired(event)) {
+      return true;
     }
-    events.splice(0, events.length, ...retained);
+    timelineState.changes.remove(event.id, event);
+    return false;
   });
+  events.splice(0, events.length, ...retained);
 };
 
 export const closePane = (timelineState: TimelineState, { paneId, at }: ClosePaneInput) => {
@@ -81,5 +52,6 @@ export const closePane = (timelineState: TimelineState, { paneId, at }: ClosePan
   const startedAtMs = parseIsoToMs(last.startedAt) ?? nowMs;
   const atMs = resolveAtMs(at, nowMs);
   last.endedAt = toIso(Math.max(startedAtMs, atMs));
+  timelineState.changes.upsert(last.id, last);
   prunePane(timelineState, paneId, nowMs);
 };

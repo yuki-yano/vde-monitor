@@ -77,6 +77,7 @@ describe("restoreMonitorRuntimeState", () => {
             paneId: "%1",
             state: "RUNNING",
             reason: "restored",
+            repoRoot: null,
             startedAt: "2024-01-01T00:00:00.000Z",
             endedAt: null,
             source: "restore",

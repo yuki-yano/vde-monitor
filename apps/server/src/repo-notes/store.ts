@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { type RepoNote, sortNotesDesc } from "@vde-monitor/shared";
 
 import { normalizeTitle } from "../monitor/monitor-utils";
+import { createChangeSet } from "../utils/change-set";
 
 export type PersistedRepoNote = RepoNote;
 export type PersistedRepoNotesRecord = Record<string, PersistedRepoNote[]>;
@@ -43,6 +44,7 @@ export const createRepoNotesStore = (options: StoreOptions = {}) => {
   const now = options.now ?? (() => new Date().toISOString());
   const createId = options.createId ?? (() => randomUUID());
   const notesByRepoRoot = new Map<string, RepoNote[]>();
+  const changes = createChangeSet<RepoNote>();
 
   const list = (repoRoot: string): RepoNote[] => {
     const notes = notesByRepoRoot.get(repoRoot) ?? [];
@@ -61,6 +63,7 @@ export const createRepoNotesStore = (options: StoreOptions = {}) => {
     };
     const current = notesByRepoRoot.get(repoRoot) ?? [];
     notesByRepoRoot.set(repoRoot, sortNotesDesc([note, ...current]));
+    changes.upsert(note.id, note);
     return cloneRepoNote(note);
   };
 
@@ -91,6 +94,7 @@ export const createRepoNotesStore = (options: StoreOptions = {}) => {
     const next = [...current];
     next[index] = updated;
     notesByRepoRoot.set(repoRoot, sortNotesDesc(next));
+    changes.upsert(updated.id, updated);
     return cloneRepoNote(updated);
   };
 
@@ -99,10 +103,12 @@ export const createRepoNotesStore = (options: StoreOptions = {}) => {
     if (!current || current.length === 0) {
       return false;
     }
-    const next = current.filter((note) => note.id !== noteId);
-    if (next.length === current.length) {
+    const removed = current.find((note) => note.id === noteId);
+    if (removed == null) {
       return false;
     }
+    changes.remove(removed.id, removed);
+    const next = current.filter((note) => note !== removed);
     if (next.length === 0) {
       notesByRepoRoot.delete(repoRoot);
       return true;
@@ -125,6 +131,7 @@ export const createRepoNotesStore = (options: StoreOptions = {}) => {
     persisted: PersistedRepoNotesRecord | Map<string, PersistedRepoNote[]> | null | undefined,
   ) => {
     notesByRepoRoot.clear();
+    changes.clear();
     if (!persisted) {
       return;
     }
@@ -148,5 +155,6 @@ export const createRepoNotesStore = (options: StoreOptions = {}) => {
     remove,
     serialize,
     restore,
+    changes,
   };
 };

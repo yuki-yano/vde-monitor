@@ -1,54 +1,24 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
 import type { SessionDetail } from "@vde-monitor/shared";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-const mocks = vi.hoisted(() => ({
-  readFileSync: vi.fn(),
-  writeFileSync: vi.fn(),
-  renameSync: vi.fn(),
-  unlinkSync: vi.fn(),
-  openSync: vi.fn(() => 42),
-  fsyncSync: vi.fn(),
-  closeSync: vi.fn(),
-  mkdirSync: vi.fn(),
-  homedir: vi.fn(() => "/mock/home"),
-}));
-
-vi.mock("node:fs", () => ({
-  default: {
-    readFileSync: mocks.readFileSync,
-    writeFileSync: mocks.writeFileSync,
-    renameSync: mocks.renameSync,
-    unlinkSync: mocks.unlinkSync,
-    openSync: mocks.openSync,
-    fsyncSync: mocks.fsyncSync,
-    closeSync: mocks.closeSync,
-    mkdirSync: mocks.mkdirSync,
-  },
-  readFileSync: mocks.readFileSync,
-  writeFileSync: mocks.writeFileSync,
-  renameSync: mocks.renameSync,
-  unlinkSync: mocks.unlinkSync,
-  openSync: mocks.openSync,
-  fsyncSync: mocks.fsyncSync,
-  closeSync: mocks.closeSync,
-  mkdirSync: mocks.mkdirSync,
-}));
-
-vi.mock("node:os", () => ({
-  default: { homedir: mocks.homedir },
-  homedir: mocks.homedir,
-}));
-
+import { createRepoNotesStore } from "./repo-notes/store";
+import { createRepositoryActivityStore } from "./repository-activity/store";
 import {
   type PersistedCompletionCursor,
+  type PersistedSession,
   type PersistedSessionRuntimeState,
-  restorePersistedState,
-  saveState,
+  type StateDatabase,
+  buildPersistedSessions,
+  openStateDatabase,
 } from "./state-store";
+import { createSessionTimelineStore } from "./state-timeline/store";
 
-const statePath = "/mock/home/.vde-monitor/state.json";
-
-const fileContents = new Map<string, string>();
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 const createSessionDetail = (overrides: Partial<SessionDetail> = {}): SessionDetail => ({
   paneId: "pane-1",
@@ -93,572 +63,440 @@ const createRuntimeState = (
   ...overrides,
 });
 
-const createRuntimeStateMap = (overrides: Partial<PersistedSessionRuntimeState> = {}) =>
-  new Map([["pane-1", createRuntimeState(overrides)]]);
+const completionCursor: PersistedCompletionCursor = {
+  epoch: "epoch-1",
+  paneInstanceKey: "pane-instance-1",
+  agent: "codex",
+  agentSessionId: "session-1",
+  identityConfirmedAt: "2026-07-10T00:00:00.000Z",
+  agentPresent: false,
+  syntheticCompletionArmed: false,
+  consecutiveAbsentObservations: 2,
+  runSeq: 3,
+  openRunSeq: null,
+  completedSeq: 3,
+  acknowledgedSeq: 2,
+};
+
+const createHarness = (startMs: number) => {
+  let nowMs = startMs;
+  const now = () => new Date(nowMs);
+  return {
+    now,
+    advance: (ms: number) => {
+      nowMs += ms;
+    },
+    at: () => new Date(nowMs).toISOString(),
+    createStores: () => ({
+      timeline: createSessionTimelineStore({ now }),
+      activity: createRepositoryActivityStore({ now }),
+      notes: createRepoNotesStore({ now: () => now().toISOString() }),
+    }),
+  };
+};
+
+type Stores = ReturnType<ReturnType<typeof createHarness>["createStores"]>;
+
+const write = (
+  database: StateDatabase,
+  stores: Stores,
+  savedAt: string,
+  sessions: ReadonlyMap<string, PersistedSession> = new Map(),
+  options?: { durable?: boolean },
+) => {
+  database.write(
+    {
+      savedAt,
+      sessions,
+      repoNotes: stores.notes.changes,
+      timeline: stores.timeline.changes,
+      repositoryActivity: {
+        trackingStartedAt: stores.activity.getTrackingStartedAt(),
+        ...stores.activity.changes,
+      },
+    },
+    options,
+  );
+};
+
+const restoreStores = (database: StateDatabase, stores: Stores) => {
+  stores.timeline.restore(database.restored.timeline);
+  stores.activity.restore(database.restored.repositoryActivity);
+  stores.notes.restore(database.restored.repoNotes);
+};
+
+let tempDir: string;
+let dbPath: string;
+const openDatabases: StateDatabase[] = [];
+const rawConnections: DatabaseSync[] = [];
+
+const open = (target = dbPath) => {
+  const database = openStateDatabase(target);
+  openDatabases.push(database);
+  return database;
+};
+
+const openRaw = () => {
+  const connection = new DatabaseSync(dbPath);
+  rawConnections.push(connection);
+  return connection;
+};
+
+const closeDatabase = (database: StateDatabase) => {
+  openDatabases.splice(openDatabases.indexOf(database), 1);
+  database.close();
+};
+
+const count = (table: string) =>
+  Number((openRaw().prepare(`SELECT count(*) AS n FROM ${table}`).get() as { n: number }).n);
 
 beforeEach(() => {
-  vi.clearAllMocks();
-  fileContents.clear();
-
-  mocks.readFileSync.mockImplementation((targetPath: unknown) => {
-    if (typeof targetPath !== "string") {
-      throw new Error("unexpected path type");
-    }
-    const raw = fileContents.get(targetPath);
-    if (raw == null) {
-      const error = new Error(`ENOENT: ${targetPath}`) as NodeJS.ErrnoException;
-      error.code = "ENOENT";
-      throw error;
-    }
-    return raw;
-  });
-
-  mocks.writeFileSync.mockImplementation((targetPath: unknown, data: unknown) => {
-    if (typeof targetPath !== "string" || typeof data !== "string") {
-      throw new Error("unexpected write args");
-    }
-    fileContents.set(targetPath, data);
-  });
-
-  mocks.renameSync.mockImplementation((sourcePath: unknown, targetPath: unknown) => {
-    if (typeof sourcePath !== "string" || typeof targetPath !== "string") {
-      throw new Error("unexpected rename args");
-    }
-    const raw = fileContents.get(sourcePath);
-    if (raw == null) {
-      throw new Error(`ENOENT: ${sourcePath}`);
-    }
-    fileContents.delete(sourcePath);
-    fileContents.set(targetPath, raw);
-  });
-
-  mocks.unlinkSync.mockImplementation((targetPath: unknown) => {
-    if (typeof targetPath === "string") {
-      fileContents.delete(targetPath);
-    }
-  });
-
-  mocks.mkdirSync.mockImplementation(() => undefined);
+  tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "vde-monitor-state-db-"));
+  dbPath = path.join(tempDir, "nested", "state.db");
 });
 
-describe("state-store timeline persistence", () => {
-  it("returns empty state only when state.json does not exist", () => {
-    const restored = restorePersistedState();
+afterEach(() => {
+  rawConnections.splice(0).forEach((connection) => connection.close());
+  openDatabases.splice(0).forEach((database) => database.close());
+  fs.rmSync(tempDir, { recursive: true, force: true });
+});
 
-    expect(restored.sessions.size).toBe(0);
-    expect(restored.timeline.size).toBe(0);
-    expect(restored.repoNotes.size).toBe(0);
-  });
-
-  it("roundtrips session runtime, timestamps, timeline, and repository notes", () => {
-    const completionCursor: PersistedCompletionCursor = {
-      epoch: "epoch-1",
-      paneInstanceKey: "pane-instance-1",
-      agent: "codex",
-      agentSessionId: "session-1",
-      identityConfirmedAt: "2026-07-10T00:00:00.000Z",
-      agentPresent: false,
-      syntheticCompletionArmed: false,
-      consecutiveAbsentObservations: 2,
-      runSeq: 3,
-      openRunSeq: null,
-      completedSeq: 3,
-      acknowledgedSeq: 2,
-    };
-    saveState(
-      [
-        createSessionDetail({
-          state: "RUNNING",
-          lastRunStartedAt: "2026-07-14T00:00:00.000Z",
-          manualSortAt: "2026-07-14T00:01:00.000Z",
-        }),
-      ],
-      {
-        runtimeStateByPaneId: createRuntimeStateMap({
-          lifecycle: "WAITING_INPUT",
-          completionCursor,
-          lastAgent: "codex",
-          lastRunStartedRunId: "epoch-1:3",
-        }),
-        timeline: {
-          "pane-1": [
-            {
-              id: "pane-1:1700000000000:1",
-              paneId: "pane-1",
-              state: "DONE",
-              reason: "completion:pending",
-              repoRoot: "/repo/a",
-              startedAt: "2026-02-07T00:00:00.000Z",
-              endedAt: null,
-              source: "view",
-            },
-          ],
-        },
-        repoNotes: {
-          "/repo/a": [
-            {
-              id: "note-1",
-              repoRoot: "/repo/a",
-              title: "todo",
-              body: "update tests",
-              createdAt: "2026-02-07T00:00:00.000Z",
-              updatedAt: "2026-02-07T00:00:00.000Z",
-            },
-          ],
-        },
-      },
-    );
-
-    const written = fileContents.get(statePath) ?? "{}";
-    expect(written).not.toContain("\n ");
-    const parsed = JSON.parse(written);
-    expect(parsed.version).toBe(3);
-    expect(parsed.sessions["pane-1"].state).toBeUndefined();
-    expect(parsed.sessions["pane-1"]).toMatchObject({
-      lifecycle: "WAITING_INPUT",
-      lastAgent: "codex",
-      completionCursor: {
-        epoch: "epoch-1",
-        identityConfirmedAt: "2026-07-10T00:00:00.000Z",
-        completedSeq: 3,
-        acknowledgedSeq: 2,
-      },
-    });
-    expect(parsed.timeline["pane-1"]).toHaveLength(1);
-    expect(parsed.repoNotes["/repo/a"]).toHaveLength(1);
-
-    const restored = restorePersistedState();
-    expect(restored.sessions.get("pane-1")).toMatchObject({
-      paneId: "pane-1",
-      lifecycle: "WAITING_INPUT",
-      lastAgent: "codex",
-      lastRunStartedAt: "2026-07-14T00:00:00.000Z",
-      lastRunStartedAtVerified: true,
-      lastRunStartedRunId: "epoch-1:3",
-      manualSortAt: "2026-07-14T00:01:00.000Z",
-      completionCursor,
-    });
-    expect(restored.timeline.get("pane-1")).toHaveLength(1);
-    expect(restored.timeline.get("pane-1")?.[0]).toMatchObject({
-      id: "pane-1:1700000000000:1",
-      repoRoot: "/repo/a",
-      state: "DONE",
-      source: "view",
-    });
-    expect(restored.repoNotes.get("/repo/a")).toHaveLength(1);
-    expect(restored.repoNotes.get("/repo/a")?.[0]?.id).toBe("note-1");
-  });
-
-  it("drops an unverified legacy run timestamp during restore", () => {
-    fileContents.set(
-      statePath,
-      `${JSON.stringify({
-        version: 3,
-        savedAt: "2026-07-14T00:02:00.000Z",
-        sessions: {
-          "pane-1": {
-            paneId: "pane-1",
-            lastOutputAt: null,
-            lastEventAt: null,
-            lastMessage: null,
-            lastInputAt: null,
-            lastRunStartedAt: "2026-07-14T00:00:00.000Z",
-            manualSortAt: null,
-            customTitle: null,
-            lifecycle: "WAITING_INPUT",
-            completionCursor: null,
-            lastAgent: "codex",
-            stateReason: "inactive_timeout",
-          },
-        },
-        timeline: {},
-        repoNotes: {},
-      })}\n`,
-    );
-
-    const restored = restorePersistedState().sessions.get("pane-1");
-    expect(restored?.lastRunStartedAt).toBeNull();
-    expect(restored?.lastRunStartedAtVerified).toBe(false);
-    expect(restored?.lastRunStartedRunId).toBeNull();
-  });
-
-  it("restores sessions/timeline/repoNotes from a single read", () => {
-    saveState([createSessionDetail()], {
-      runtimeStateByPaneId: createRuntimeStateMap(),
-      timeline: {
-        "pane-1": [
-          {
-            id: "pane-1:1700000000000:1",
-            paneId: "pane-1",
-            state: "RUNNING",
-            reason: "poll",
-            startedAt: "2026-02-07T00:00:00.000Z",
-            endedAt: null,
-            source: "poll",
-          },
-        ],
-      },
-      repoNotes: {
-        "/repo/a": [
-          {
-            id: "note-1",
-            repoRoot: "/repo/a",
-            title: "todo",
-            body: "update tests",
-            createdAt: "2026-02-07T00:00:00.000Z",
-            updatedAt: "2026-02-07T00:00:00.000Z",
-          },
-        ],
-      },
-    });
-    mocks.readFileSync.mockClear();
-
-    const restored = restorePersistedState();
-
-    expect(mocks.readFileSync).toHaveBeenCalledTimes(1);
-    expect(restored.sessions.get("pane-1")?.paneId).toBe("pane-1");
-    expect(restored.timeline.get("pane-1")).toHaveLength(1);
-    expect(restored.repoNotes.get("/repo/a")).toHaveLength(1);
-  });
-
-  it("roundtrips repository activity without coupling it to session persistence", () => {
-    const repositoryActivity = {
-      trackingStartedAt: "2026-07-10T00:00:00.000Z",
-      savedAt: "2026-07-10T00:01:00.000Z",
-      intervals: [
-        {
-          id: "%1:1783641600000:1",
-          paneId: "%1",
-          repoRoot: "/repo/a",
-          runId: "epoch-a:1",
-          startedAt: "2026-07-10T00:00:00.000Z",
-          endedAt: null,
-        },
-      ],
-      completedRuns: [
-        {
-          epoch: "epoch-a",
-          runSeq: 1,
-          repoRoot: "/repo/a",
-          completedAt: "2026-07-10T00:00:30.000Z",
-        },
-      ],
-      gaps: [],
-    };
-    saveState([createSessionDetail()], {
-      runtimeStateByPaneId: createRuntimeStateMap(),
-      repositoryActivity,
-    });
-
-    const parsed = JSON.parse(fileContents.get(statePath) ?? "{}");
-    expect(parsed.repositoryActivity).toEqual(repositoryActivity);
-    expect(restorePersistedState().repositoryActivity).toEqual(repositoryActivity);
-  });
-
-  it("reports an incompatible persisted schema instead of silently discarding it", () => {
-    fileContents.set(
-      statePath,
-      `${JSON.stringify(
-        {
-          version: 2,
-          savedAt: "2026-02-07T00:00:00.000Z",
-          sessions: {
-            "pane-1": {
-              paneId: "pane-1",
-              lastOutputAt: null,
-              lastEventAt: null,
-              lastMessage: null,
-              lastInputAt: null,
-              customTitle: null,
-              state: "RUNNING",
-              stateReason: "reason",
-            },
-          },
-          timeline: {},
-          repoNotes: {},
-        },
-        null,
-        2,
-      )}\n`,
-    );
-
-    expect(() => restorePersistedState()).toThrow("persisted state is corrupt: invalid schema");
-  });
-
-  it("reports invalid JSON instead of silently starting with empty state", () => {
-    fileContents.set(statePath, "{broken");
-
-    expect(() => restorePersistedState()).toThrow("persisted state is corrupt: invalid JSON");
-  });
-
-  it.each([
-    [
-      "session",
-      (state: Record<string, unknown>) => {
-        (state.sessions as Record<string, unknown>)["pane-1"] = { paneId: "pane-1" };
-      },
-    ],
-    [
-      "timeline",
-      (state: Record<string, unknown>) => {
-        (state.timeline as Record<string, unknown>)["pane-1"] = [{ paneId: "pane-1" }];
-      },
-    ],
-    [
-      "repo note",
-      (state: Record<string, unknown>) => {
-        (state.repoNotes as Record<string, unknown>)["/repo/a"] = [{ repoRoot: "/repo/a" }];
-      },
-    ],
-  ])("reports a corrupt nested %s instead of silently dropping it", (_label, corrupt) => {
-    saveState([createSessionDetail()], {
-      runtimeStateByPaneId: createRuntimeStateMap(),
-      timeline: {},
-      repoNotes: {},
-    });
-    const state = JSON.parse(fileContents.get(statePath) ?? "{}") as Record<string, unknown>;
-    corrupt(state);
-    fileContents.set(statePath, JSON.stringify(state));
-
-    expect(() => restorePersistedState()).toThrow("persisted state is corrupt: invalid schema");
-  });
-
-  it("atomically replaces state.json through a temporary file", () => {
-    saveState([createSessionDetail()], {
-      runtimeStateByPaneId: createRuntimeStateMap(),
-    });
-
-    expect(mocks.writeFileSync).toHaveBeenCalledWith(
-      expect.stringMatching(/\/\.state\.json\.\d+\..+\.tmp$/),
-      expect.any(String),
-      expect.objectContaining({ mode: 0o600 }),
-    );
-    expect(mocks.renameSync).toHaveBeenCalledWith(expect.stringContaining(".tmp"), statePath);
-    expect(mocks.openSync).toHaveBeenCalledWith(expect.stringContaining(".tmp"), "r+");
-    expect(mocks.fsyncSync).toHaveBeenCalledWith(42);
-    expect(mocks.closeSync).toHaveBeenCalledWith(42);
-    expect(fileContents.has(statePath)).toBe(true);
-  });
-
-  it("restores a version 3 timeline event without repoRoot", () => {
-    fileContents.set(
-      statePath,
-      `${JSON.stringify(
-        {
-          version: 3,
-          savedAt: "2026-02-07T00:00:00.000Z",
-          sessions: {
-            "pane-1": {
-              paneId: "pane-1",
-              lastOutputAt: null,
-              lastEventAt: null,
-              lastMessage: null,
-              lastInputAt: null,
-              customTitle: null,
-              lifecycle: "RUNNING",
-              completionCursor: null,
-              lastAgent: "codex",
-              stateReason: "reason",
-            },
-          },
-          timeline: {
-            "pane-1": [
-              {
-                id: "pane-1:1700000000000:1",
-                paneId: "pane-1",
-                state: "RUNNING",
-                reason: "poll",
-                startedAt: "2026-02-07T00:00:00.000Z",
-                endedAt: null,
-                source: "poll",
-              },
-            ],
-          },
-          repoNotes: {},
-        },
-        null,
-        2,
-      )}\n`,
-    );
-
-    const { sessions: restoredSessions, timeline: restoredTimeline } = restorePersistedState();
-    expect(restoredSessions.get("pane-1")?.lastRunStartedAt).toBeNull();
-    expect(restoredSessions.get("pane-1")?.lastRunStartedAtVerified).toBe(false);
-    expect(restoredSessions.get("pane-1")?.manualSortAt).toBeUndefined();
-    expect(restoredTimeline.get("pane-1")).toHaveLength(1);
-    expect(restoredTimeline.get("pane-1")?.[0]?.repoRoot).toBeUndefined();
-
-    saveState([], {
-      runtimeStateByPaneId: new Map(),
-      retainedSessions: restoredSessions,
-    });
-    const resaved = JSON.parse(fileContents.get(statePath) ?? "{}");
-    expect(resaved.sessions["pane-1"].lastRunStartedAt).toBeNull();
-    expect(resaved.sessions["pane-1"].manualSortAt).toBeNull();
-  });
-
-  it("retains a cold-restored cursor when no pane has committed yet", () => {
-    const completionCursor: PersistedCompletionCursor = {
-      epoch: "cold-epoch",
-      paneInstanceKey: "pane-instance-1",
-      agent: "codex",
-      agentSessionId: "session-1",
-      identityConfirmedAt: "2026-07-10T00:00:00.000Z",
-      agentPresent: true,
-      syntheticCompletionArmed: false,
-      consecutiveAbsentObservations: 0,
-      runSeq: 1,
-      openRunSeq: null,
-      completedSeq: 1,
-      acknowledgedSeq: 0,
-    };
-    saveState([createSessionDetail({ state: "DONE" })], {
-      runtimeStateByPaneId: createRuntimeStateMap({
-        lifecycle: "WAITING_INPUT",
-        completionCursor,
-        lastAgent: "codex",
-      }),
-    });
-    const retainedSessions = restorePersistedState().sessions;
-
-    saveState([], {
-      runtimeStateByPaneId: new Map(),
-      retainedSessions,
-    });
-
-    const restoredAgain = restorePersistedState().sessions.get("pane-1");
-    expect(restoredAgain).toMatchObject({
-      lifecycle: "WAITING_INPUT",
-      lastAgent: "codex",
-      completionCursor: {
-        epoch: "cold-epoch",
-        completedSeq: 1,
-        acknowledgedSeq: 0,
-      },
-    });
-  });
-
+describe("buildPersistedSessions", () => {
   it("requires explicit canonical runtime state for every saved session", () => {
     expect(() =>
-      saveState([createSessionDetail()], {
+      buildPersistedSessions([createSessionDetail()], {
         runtimeStateByPaneId: new Map(),
+        retainedSessions: new Map(),
       }),
     ).toThrow("missing persisted runtime state for pane pane-1");
-    expect(mocks.writeFileSync).not.toHaveBeenCalled();
   });
 
-  it("reports an invalid version 3 session instead of partially restoring the file", () => {
-    const completionCursor: PersistedCompletionCursor = {
-      epoch: "epoch-1",
-      paneInstanceKey: "pane-instance-1",
-      agent: "codex",
-      agentSessionId: "session-1",
-      identityConfirmedAt: "2026-07-10T00:00:00.000Z",
-      agentPresent: true,
-      syntheticCompletionArmed: false,
-      consecutiveAbsentObservations: 0,
-      runSeq: 1,
-      openRunSeq: null,
-      completedSeq: 1,
-      acknowledgedSeq: 0,
-    };
-    saveState([createSessionDetail()], {
-      runtimeStateByPaneId: createRuntimeStateMap({ completionCursor }),
+  it("prefers committed sessions over retained restored sessions", () => {
+    const sessions = buildPersistedSessions([createSessionDetail({ stateReason: "live" })], {
+      runtimeStateByPaneId: new Map([["pane-1", createRuntimeState()]]),
+      retainedSessions: new Map([
+        [
+          "pane-1",
+          {
+            ...buildPersistedSessions([createSessionDetail({ stateReason: "stale" })], {
+              runtimeStateByPaneId: new Map([["pane-1", createRuntimeState()]]),
+              retainedSessions: new Map(),
+            }).get("pane-1")!,
+          },
+        ],
+      ]),
     });
-    const persisted = JSON.parse(fileContents.get(statePath) ?? "{}");
-    persisted.sessions["pane-1"].completionCursor.identityConfirmedAt = "invalid";
-    persisted.sessions["pane-2"] = {
-      ...persisted.sessions["pane-1"],
-      paneId: "pane-2",
-      completionCursor: null,
-    };
-    persisted.timeline["pane-2"] = [
-      {
-        id: "pane-2:1700000000000:1",
-        paneId: "pane-2",
-        state: "RUNNING",
-        reason: "poll",
-        startedAt: "2026-07-10T00:00:00.000Z",
-        endedAt: null,
-        source: "poll",
-      },
-    ];
-    persisted.repoNotes["/repo/a"] = [
-      {
-        id: "note-1",
-        repoRoot: "/repo/a",
-        title: null,
-        body: "keep",
-        createdAt: "2026-07-10T00:00:00.000Z",
-        updatedAt: "2026-07-10T00:00:00.000Z",
-      },
-    ];
-    fileContents.set(statePath, `${JSON.stringify(persisted, null, 2)}\n`);
 
-    expect(() => restorePersistedState()).toThrow("persisted state is corrupt: invalid schema");
+    expect(sessions.get("pane-1")?.stateReason).toBe("live");
   });
 });
 
-describe("saveState content dedup", () => {
-  it("skips the write when skipIfContentKey matches the current content", () => {
-    const session = createSessionDetail();
-    const first = saveState([session], { runtimeStateByPaneId: createRuntimeStateMap() });
-    expect(first.written).toBe(true);
-    const writesAfterFirst = mocks.writeFileSync.mock.calls.length;
+describe("openStateDatabase", () => {
+  it("starts an in-memory database empty with tracking started at initialization", () => {
+    const database = open(":memory:");
 
-    const second = saveState([session], {
-      runtimeStateByPaneId: createRuntimeStateMap(),
-      skipIfContentKey: first.contentKey,
-    });
-    expect(second.written).toBe(false);
-    expect(second.contentKey).toBe(first.contentKey);
-    expect(mocks.writeFileSync.mock.calls.length).toBe(writesAfterFirst);
-  });
-
-  it("ignores the repositoryActivity savedAt timestamp in the content key", () => {
-    const session = createSessionDetail();
-    const activity = (savedAt: string) => ({
-      trackingStartedAt: "2026-07-01T00:00:00.000Z",
-      savedAt,
+    expect(database.restored.sessions.size).toBe(0);
+    expect(database.restored.timeline.size).toBe(0);
+    expect(database.restored.repoNotes.size).toBe(0);
+    expect(database.restored.repositoryActivity).toMatchObject({
+      savedAt: null,
       intervals: [],
       completedRuns: [],
       gaps: [],
     });
-
-    const first = saveState([session], {
-      runtimeStateByPaneId: createRuntimeStateMap(),
-      repositoryActivity: activity("2026-07-18T00:00:00.000Z"),
-    });
-    // repositoryActivity.serialize() stamps a new savedAt on every call; that
-    // alone must not defeat the unchanged-content skip.
-    const second = saveState([session], {
-      runtimeStateByPaneId: createRuntimeStateMap(),
-      repositoryActivity: activity("2026-07-18T00:00:03.000Z"),
-      skipIfContentKey: first.contentKey,
-    });
-    expect(second.written).toBe(false);
-    expect(second.contentKey).toBe(first.contentKey);
-
-    const changed = saveState([session], {
-      runtimeStateByPaneId: createRuntimeStateMap(),
-      repositoryActivity: {
-        ...activity("2026-07-18T00:00:06.000Z"),
-        intervals: [{ startedAt: "2026-07-18T00:00:00.000Z", endedAt: null }],
-      },
-      skipIfContentKey: second.contentKey,
-    });
-    expect(changed.written).toBe(true);
   });
 
-  it("writes when content changed even if a previous content key is provided", () => {
-    const first = saveState([createSessionDetail()], {
-      runtimeStateByPaneId: createRuntimeStateMap(),
+  it("restores the same memory state after operations, flush, close, and reopen", () => {
+    const harness = createHarness(Date.parse("2026-07-01T00:00:00.000Z"));
+    const database = open();
+    const stores = harness.createStores();
+    restoreStores(database, stores);
+
+    stores.timeline.record({ paneId: "%1", state: "RUNNING", reason: "old", at: harness.at() });
+    stores.activity.observePane({
+      paneId: "%1",
+      running: true,
+      repoRoot: "/repo/a",
+      runId: "epoch-a:1",
+      verified: true,
+      at: harness.at(),
     });
-    const changed = saveState([createSessionDetail({ lastInputAt: "2026-07-18T00:00:00.000Z" })], {
-      runtimeStateByPaneId: createRuntimeStateMap(),
-      skipIfContentKey: first.contentKey,
+    const removedNote = stores.notes.create("/repo/a", { title: "drop", body: "x" });
+    harness.advance(60_000);
+    stores.timeline.closePane({ paneId: "%1", at: harness.at() });
+    stores.activity.closePane("%1", harness.at());
+    stores.activity.recordCompletedRun({
+      epoch: "epoch-a",
+      runSeq: 1,
+      repoRoot: "/repo/a",
+      source: "hook:stop",
+      at: harness.at(),
     });
-    expect(changed.written).toBe(true);
-    expect(changed.contentKey).not.toBe(first.contentKey);
+    write(database, stores, harness.at());
+
+    // Everything above falls out of the 30 day retention window.
+    harness.advance(31 * DAY_MS);
+    stores.timeline.record({ paneId: "%2", state: "RUNNING", reason: "run", at: harness.at() });
+    stores.activity.observePane({
+      paneId: "%2",
+      running: true,
+      repoRoot: "/repo/b",
+      runId: "epoch-b:1",
+      verified: true,
+      at: harness.at(),
+    });
+    stores.activity.recordCoverageGap({
+      startedAt: new Date(harness.now().getTime() - 10_000).toISOString(),
+      endedAt: new Date(harness.now().getTime() - 5_000).toISOString(),
+    });
+    stores.activity.recordCoverageGap({
+      startedAt: new Date(harness.now().getTime() - 7_000).toISOString(),
+      endedAt: harness.at(),
+    });
+    harness.advance(30_000);
+    stores.timeline.record({ paneId: "%2", state: "WAITING_INPUT", reason: "idle" });
+    const keptNote = stores.notes.create("/repo/b", { title: "keep", body: "first" });
+    stores.notes.update("/repo/b", keptNote.id, { title: "keep", body: "second" });
+    stores.notes.remove("/repo/a", removedNote.id);
+    // Restore closes intervals still open at saved_at, so close it to compare.
+    stores.activity.closePane("%2", harness.at());
+    stores.timeline.pruneExpired();
+    const sessions = buildPersistedSessions(
+      [createSessionDetail({ paneId: "%2", lastRunStartedAt: "2026-08-01T00:00:00.000Z" })],
+      {
+        runtimeStateByPaneId: new Map([
+          ["%2", createRuntimeState({ completionCursor, lastRunStartedRunId: "epoch-1:3" })],
+        ]),
+        retainedSessions: new Map(),
+      },
+    );
+    write(database, stores, harness.at(), sessions);
+    closeDatabase(database);
+
+    const reopened = open();
+    const restoredStores = harness.createStores();
+    restoreStores(reopened, restoredStores);
+
+    expect(restoredStores.timeline.serialize()).toEqual(stores.timeline.serialize());
+    expect(restoredStores.activity.serialize()).toEqual(stores.activity.serialize());
+    expect(restoredStores.notes.serialize()).toEqual(stores.notes.serialize());
+    expect(reopened.restored.sessions).toEqual(sessions);
+    expect(stores.activity.serialize().gaps).toHaveLength(1);
+    expect(stores.notes.serialize()["/repo/b"]?.[0]?.body).toBe("second");
+    expect(count("timeline_events")).toBe(2);
+    expect(count("activity_intervals")).toBe(1);
+    expect(count("completed_runs")).toBe(0);
+    expect(count("repo_notes")).toBe(1);
+  });
+
+  it("writes only saved_at when nothing changed", () => {
+    const harness = createHarness(Date.parse("2026-07-01T00:00:00.000Z"));
+    const database = open();
+    const stores = harness.createStores();
+    restoreStores(database, stores);
+    stores.timeline.record({ paneId: "%1", state: "RUNNING", reason: "run", at: harness.at() });
+    stores.notes.create("/repo/a", { body: "note" });
+    const sessions = buildPersistedSessions([createSessionDetail()], {
+      runtimeStateByPaneId: new Map([["pane-1", createRuntimeState()]]),
+      retainedSessions: new Map(),
+    });
+    write(database, stores, harness.at(), sessions);
+
+    const raw = openRaw();
+    raw.exec("CREATE TABLE audit (entry TEXT NOT NULL)");
+    [
+      "meta",
+      "sessions",
+      "repo_notes",
+      "timeline_events",
+      "activity_intervals",
+      "completed_runs",
+      "coverage_gaps",
+    ].forEach((table) => {
+      ["INSERT", "UPDATE", "DELETE"].forEach((operation) => {
+        const row = operation === "DELETE" ? "OLD" : "NEW";
+        const detail = table === "meta" ? `|| ':' || ${row}.key` : "";
+        raw.exec(
+          `CREATE TRIGGER audit_${table}_${operation} AFTER ${operation} ON ${table} BEGIN INSERT INTO audit (entry) VALUES ('${table}:${operation}' ${detail}); END`,
+        );
+      });
+    });
+
+    harness.advance(30_000);
+    write(database, stores, harness.at(), sessions);
+
+    expect(raw.prepare("SELECT entry FROM audit").all()).toEqual([
+      { entry: "meta:UPDATE:saved_at" },
+    ]);
+  });
+
+  it("deletes rows for removed sessions, notes, and pruned history", () => {
+    const harness = createHarness(Date.parse("2026-07-01T00:00:00.000Z"));
+    const database = open();
+    const stores = harness.createStores();
+    restoreStores(database, stores);
+    stores.timeline.record({ paneId: "%1", state: "RUNNING", reason: "run", at: harness.at() });
+    stores.timeline.closePane({ paneId: "%1", at: harness.at() });
+    const note = stores.notes.create("/repo/a", { body: "note" });
+    const sessions = buildPersistedSessions([createSessionDetail()], {
+      runtimeStateByPaneId: new Map([["pane-1", createRuntimeState()]]),
+      retainedSessions: new Map(),
+    });
+    write(database, stores, harness.at(), sessions);
+    expect([count("sessions"), count("repo_notes"), count("timeline_events")]).toEqual([1, 1, 1]);
+
+    stores.notes.remove("/repo/a", note.id);
+    harness.advance(31 * DAY_MS);
+    stores.timeline.pruneExpired();
+    write(database, stores, harness.at(), new Map());
+
+    expect([count("sessions"), count("repo_notes"), count("timeline_events")]).toEqual([0, 0, 0]);
+  });
+
+  it("keeps changes pending after a failed write and resends them on the next write", () => {
+    const harness = createHarness(Date.parse("2026-07-01T00:00:00.000Z"));
+    const database = open();
+    const stores = harness.createStores();
+    restoreStores(database, stores);
+    write(database, stores, harness.at());
+    const raw = openRaw();
+    raw.exec(
+      "CREATE TRIGGER block_timeline BEFORE INSERT ON timeline_events BEGIN SELECT RAISE(ABORT, 'blocked'); END",
+    );
+    stores.timeline.record({ paneId: "%1", state: "RUNNING", reason: "run", at: harness.at() });
+    const sessions = buildPersistedSessions([createSessionDetail()], {
+      runtimeStateByPaneId: new Map([["pane-1", createRuntimeState()]]),
+      retainedSessions: new Map(),
+    });
+
+    expect(() => write(database, stores, harness.at(), sessions, { durable: true })).toThrow(
+      "blocked",
+    );
+    expect(stores.timeline.changes.upserts.size).toBe(1);
+    expect([count("sessions"), count("timeline_events")]).toEqual([0, 0]);
+
+    raw.exec("DROP TRIGGER block_timeline");
+    write(database, stores, harness.at(), sessions, { durable: true });
+
+    expect(stores.timeline.changes.upserts.size).toBe(0);
+    expect([count("sessions"), count("timeline_events")]).toEqual([1, 1]);
+  });
+
+  it("persists restore normalization once so stored history matches memory", () => {
+    const harness = createHarness(Date.parse("2026-07-01T00:10:00.000Z"));
+    const seeded = open();
+    closeDatabase(seeded);
+    const raw = openRaw();
+    raw.exec(`
+      INSERT INTO timeline_events VALUES
+        ('%1:1:1', '%1', 'RUNNING', 'run', NULL, '2026-07-01T00:00:00.000Z', '2026-07-01T00:01:00.000Z', 'poll'),
+        ('%1:2:2', '%1', 'RUNNING', 'run', NULL, '2026-07-01T00:01:00.000Z', NULL, 'poll');
+      INSERT INTO activity_intervals VALUES
+        ('%1:1:1', '%1', '/repo/a', 'epoch-a:1', 1, '2026-07-01T00:00:00.000Z', NULL);
+      INSERT INTO meta VALUES ('saved_at', '2026-07-01T00:05:00.000Z');
+    `);
+
+    const database = open();
+    const stores = harness.createStores();
+    restoreStores(database, stores);
+    write(database, stores, harness.at());
+
+    expect(raw.prepare("SELECT id, ended_at FROM timeline_events").all()).toEqual([
+      { id: "%1:1:1", ended_at: null },
+    ]);
+    expect(raw.prepare("SELECT ended_at FROM activity_intervals").all()).toEqual([
+      { ended_at: "2026-07-01T00:05:00.000Z" },
+    ]);
+    expect(raw.prepare("SELECT started_at, ended_at FROM coverage_gaps").all()).toEqual([
+      { started_at: "2026-07-01T00:05:00.000Z", ended_at: "2026-07-01T00:10:00.000Z" },
+    ]);
+  });
+
+  it("drops an unverified run timestamp from a restored session", () => {
+    const seeded = open();
+    closeDatabase(seeded);
+    const session = buildPersistedSessions([createSessionDetail()], {
+      runtimeStateByPaneId: new Map([["pane-1", createRuntimeState()]]),
+      retainedSessions: new Map(),
+    }).get("pane-1")!;
+    openRaw()
+      .prepare("INSERT INTO sessions (pane_id, data) VALUES (?, ?)")
+      .run(
+        "pane-1",
+        JSON.stringify({
+          ...session,
+          lastRunStartedAt: "2026-07-14T00:00:00.000Z",
+          lastRunStartedAtVerified: false,
+        }),
+      );
+
+    const restored = open().restored.sessions.get("pane-1");
+
+    expect(restored?.lastRunStartedAt).toBeNull();
+    expect(restored?.lastRunStartedRunId).toBeNull();
+  });
+
+  it("creates the database, WAL, and shared-memory files owner-only", () => {
+    const harness = createHarness(Date.parse("2026-07-01T00:00:00.000Z"));
+    const database = open();
+    const stores = harness.createStores();
+    restoreStores(database, stores);
+    stores.notes.create("/repo/a", { body: "note" });
+    write(database, stores, harness.at());
+
+    expect(fs.statSync(path.dirname(dbPath)).mode & 0o777).toBe(0o700);
+    [dbPath, `${dbPath}-wal`, `${dbPath}-shm`].forEach((filePath) => {
+      expect(fs.statSync(filePath).mode & 0o777).toBe(0o600);
+    });
+  });
+
+  it("restricts an existing database file to its owner", () => {
+    closeDatabase(open());
+    fs.chmodSync(dbPath, 0o644);
+
+    open();
+
+    expect(fs.statSync(dbPath).mode & 0o777).toBe(0o600);
+  });
+
+  it("fails fast on a corrupt database file", () => {
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    fs.writeFileSync(dbPath, Buffer.alloc(8192, "not a sqlite database"));
+
+    expect(() => open()).toThrow(`persisted state is corrupt: ${dbPath}`);
+  });
+
+  it("fails fast on an unknown schema version", () => {
+    closeDatabase(open());
+    openRaw().exec("PRAGMA user_version = 99");
+
+    expect(() => open()).toThrow("unsupported schema version 99");
+  });
+
+  it("fails fast on an invalid session row", () => {
+    closeDatabase(open());
+    openRaw()
+      .prepare("INSERT INTO sessions (pane_id, data) VALUES (?, ?)")
+      .run("pane-1", JSON.stringify({ paneId: "pane-1" }));
+
+    expect(() => open()).toThrow("persisted state is corrupt: invalid session pane-1");
+  });
+
+  it("checkpoints the WAL into the database file on close", () => {
+    const harness = createHarness(Date.parse("2026-07-01T00:00:00.000Z"));
+    const database = open();
+    const stores = harness.createStores();
+    restoreStores(database, stores);
+    // A second connection keeps SQLite from deleting the WAL on close.
+    const reader = openRaw();
+    reader.prepare("SELECT count(*) FROM meta").get();
+    stores.notes.create("/repo/a", { body: "note" });
+    write(database, stores, harness.at());
+    expect(fs.statSync(`${dbPath}-wal`).size).toBeGreaterThan(0);
+
+    closeDatabase(database);
+
+    expect(fs.statSync(`${dbPath}-wal`).size).toBe(0);
+    expect(reader.prepare("SELECT count(*) AS n FROM repo_notes").get()).toEqual({ n: 1 });
   });
 });

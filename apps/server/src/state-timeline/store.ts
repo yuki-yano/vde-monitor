@@ -1,9 +1,6 @@
-import {
-  type ClosePaneInput,
-  closePane as closePaneEvent,
-  evictOverflowEvents,
-  prunePane,
-} from "./prune";
+import { createChangeSet } from "../utils/change-set";
+
+import { type ClosePaneInput, closePane as closePaneEvent, prunePane } from "./prune";
 import {
   DEFAULT_RETENTION_MS,
   type GetRepoTimelineInput,
@@ -15,6 +12,7 @@ import { type RecordStateTransitionInput, recordStateTransition } from "./record
 import {
   type SessionTimelinePersistedEvent,
   type SessionTimelinePersistedEvents,
+  type TimelineEvent,
   normalizeRestoredPaneEvents,
 } from "./timeline-restore";
 import type { TimelineState } from "./types";
@@ -22,12 +20,16 @@ import type { TimelineState } from "./types";
 type StoreOptions = {
   now?: () => Date;
   retentionMs?: number;
-  maxEvents?: number;
 };
 
-// Bounds persisted state size; retention alone lets busy panes accumulate
-// tens of thousands of events.
-const DEFAULT_MAX_EVENTS = 10_000;
+const isSamePersistedEvent = (persisted: SessionTimelinePersistedEvent, event: TimelineEvent) =>
+  persisted.paneId === event.paneId &&
+  persisted.state === event.state &&
+  persisted.reason === event.reason &&
+  (persisted.repoRoot ?? null) === event.repoRoot &&
+  persisted.startedAt === event.startedAt &&
+  (persisted.endedAt ?? null) === event.endedAt &&
+  persisted.source === event.source;
 
 export const createSessionTimelineStore = (options: StoreOptions = {}) => {
   const timelineState: TimelineState = {
@@ -35,7 +37,7 @@ export const createSessionTimelineStore = (options: StoreOptions = {}) => {
     sequence: 0,
     now: options.now ?? (() => new Date()),
     retentionMs: options.retentionMs ?? DEFAULT_RETENTION_MS,
-    maxEvents: options.maxEvents ?? DEFAULT_MAX_EVENTS,
+    changes: createChangeSet<TimelineEvent>(),
   };
 
   const record = (input: RecordStateTransitionInput) => recordStateTransition(timelineState, input);
@@ -47,15 +49,23 @@ export const createSessionTimelineStore = (options: StoreOptions = {}) => {
   const getRepoTimeline = (input: GetRepoTimelineInput) => queryRepoTimeline(timelineState, input);
 
   const reset = () => {
+    timelineState.eventsByPane.forEach((events) => {
+      events.forEach((event) => timelineState.changes.remove(event.id, event));
+    });
     timelineState.eventsByPane.clear();
   };
 
-  const serialize = (): SessionTimelinePersistedEvents => {
+  // Recording prunes only the pane it touches, so panes that stopped changing
+  // are pruned here.
+  const pruneExpired = () => {
     const nowMs = timelineState.now().getTime();
     timelineState.eventsByPane.forEach((_events, paneId) => {
       prunePane(timelineState, paneId, nowMs);
     });
-    evictOverflowEvents(timelineState);
+  };
+
+  const serialize = (): SessionTimelinePersistedEvents => {
+    pruneExpired();
     const output: SessionTimelinePersistedEvents = {};
     timelineState.eventsByPane.forEach((events, paneId) => {
       if (events.length === 0) {
@@ -75,16 +85,19 @@ export const createSessionTimelineStore = (options: StoreOptions = {}) => {
   ) => {
     timelineState.eventsByPane.clear();
     timelineState.sequence = 0;
+    timelineState.changes.clear();
     if (!persisted) {
       return;
     }
 
+    const loadedById = new Map<string, SessionTimelinePersistedEvent>();
     const entries =
       persisted instanceof Map ? Array.from(persisted.entries()) : Object.entries(persisted);
     entries.forEach(([paneId, events]) => {
       if (!paneId || !Array.isArray(events)) {
         return;
       }
+      events.forEach((event) => loadedById.set(event.id, event));
       const { events: restored, maxSequence } = normalizeRestoredPaneEvents(paneId, events);
       if (restored.length > 0) {
         timelineState.eventsByPane.set(paneId, restored);
@@ -92,11 +105,22 @@ export const createSessionTimelineStore = (options: StoreOptions = {}) => {
       timelineState.sequence = Math.max(timelineState.sequence, maxSequence);
     });
 
-    const nowMs = timelineState.now().getTime();
-    timelineState.eventsByPane.forEach((_events, paneId) => {
-      prunePane(timelineState, paneId, nowMs);
+    pruneExpired();
+
+    // Normalization merges, clamps and closes events; persist that result once
+    // so the stored history matches memory.
+    timelineState.eventsByPane.forEach((events) => {
+      events.forEach((event) => {
+        const loaded = loadedById.get(event.id);
+        loadedById.delete(event.id);
+        if (loaded == null || !isSamePersistedEvent(loaded, event)) {
+          timelineState.changes.upsert(event.id, event);
+        }
+      });
     });
-    evictOverflowEvents(timelineState);
+    loadedById.forEach((event, id) => {
+      timelineState.changes.remove(id, { ...event, repoRoot: event.repoRoot ?? null });
+    });
   };
 
   return {
@@ -105,7 +129,9 @@ export const createSessionTimelineStore = (options: StoreOptions = {}) => {
     getTimeline,
     getRepoTimeline,
     reset,
+    pruneExpired,
     serialize,
     restore,
+    changes: timelineState.changes,
   };
 };

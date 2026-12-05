@@ -160,35 +160,6 @@ describe("createRepositoryActivityStore", () => {
     ]);
   });
 
-  it("resets coverage instead of partially restoring an invalid activity snapshot", () => {
-    const nowMs = Date.parse("2026-07-11T00:10:00.000Z");
-    const store = createRepositoryActivityStore({ now: () => new Date(nowMs) });
-
-    store.restore({
-      trackingStartedAt: "2026-07-11T00:00:00.000Z",
-      savedAt: "2026-07-11T00:05:00.000Z",
-      intervals: [
-        {
-          id: "%1:1",
-          paneId: "%1",
-          repoRoot: "/work/a",
-          runId: "epoch-a:1",
-          startedAt: "2026-07-11T00:00:00.000Z",
-          endedAt: "2026-07-11T00:01:00.000Z",
-        },
-      ],
-      completedRuns: [],
-      gaps: [],
-    });
-
-    const activity = store.getActivity("15m");
-    expect(activity.items).toEqual([]);
-    expect(activity.coverage).toMatchObject({
-      trackingStartedAt: at(nowMs),
-      gapDurationMs: 15 * 60 * 1000,
-    });
-  });
-
   it("merges overlapping pane observation failures into one coverage gap", () => {
     let nowMs = Date.parse("2026-07-11T00:00:00.000Z");
     const store = createRepositoryActivityStore({ now: () => new Date(nowMs) });
